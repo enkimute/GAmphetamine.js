@@ -25,7 +25,9 @@
 // precompile      -> precompile all functions. (gets slow for big algebras, defaults to false)
 // flat            -> use flat storage model. (full 2^n sized multivectors)
 // CSE             -> perform extra CSE. (defaults to true) 
+// CSEAlternatives -> also try compiling without each speculative CSE transform, keep what needs fewer operations. (defaults to true)
 // prefetch        -> prefetch mv coefficients. 
+// joinDirection   -> operand order of the regressive product: -1 (default, ganja.js compatible) a&b = J⁻¹(Jb∧Ja), +1 a&b = J⁻¹(Ja∧Jb).
 // reciprocalHoist -> replace repeated divisions by the same denominator with one reciprocal helper. (defaults to true)
 // floatMode       -> numeric output mode. "f32-store" wraps final stores/returns in Math.fround.
 // debug           -> store debug information (code generated, etc ..)
@@ -33,11 +35,14 @@
 ///////////////////////////////////////////////////////////////////////////////////////////
 
 import rationalPolynomial from './rationalPolynomial.js';
+import emitCoefficients from './coefficientEmitter.js';
+import { CoefficientNode } from './coefficientNodes.js';
 import getInterpreters from './renderInterpreters.js';
 import { renderSVG } from './renderSVG.js';
 import { renderGL }  from './renderGL.js';
 import symbolicOperators from './symbolicOperators.js';
 import linkTranspiler from './transpile.js';
+import createExtensor from './extensor.js';
 
 // Miniature symbolic geometric algebra implementation.
 export default function Algebra(...args) {
@@ -47,11 +52,11 @@ export default function Algebra(...args) {
   ///////////////////////////////////////////////////////////////////////////////////////////
   
   // Default options.
-  var options = { p:0, q:0, r:0, CSE:false, prefetch:true, precompile:false, printPrecision:3, writeZeroOutputs:true, floatMode:'f32', reciprocalHoist:true };
+  var options = { p:0, q:0, r:0, CSE:true, prefetch:true, precompile:false, printPrecision:3, writeZeroOutputs:true, floatMode:'f32', reciprocalHoist:true, joinDirection:-1, CSEAlternatives:true };
   
   // Argument processing - single string algebra shortcuts - if not recognized use it as metric string.
   if (typeof args[0] == "string") args = ({
-    "2DPGA":[2,0,1,{basis:["1","e1","e2","e0","e20","e01","e12","e012"], CSE:false }],
+    "2DPGA":[2,0,1,{basis:["1","e1","e2","e0","e20","e01","e12","e012"], CSE:true }],
     "3DPGA":[3,0,1,{basis:["1","e1","e2","e3","e0","e01","e02","e03","e12","e31","e23","e032","e013","e021","e123","e0123"], CSE:true, types: [
       // Grade types.
       { name:'scalar',      layout: ["1"] },
@@ -75,6 +80,11 @@ export default function Algebra(...args) {
       // General Even, General Odd.
       { name:'even',        layout: ["1","e23","e31","e12","e01","e02","e03","e0123"] },
       { name:'odd',         layout: ["e1","e2","e3","e0","e032","e013","e021","e123"] },
+      // Normalized elements.
+      { name:'motor',       layout: ["1","e23","e31","e12","e01","e02","e03","e0123"], condition:m=>m*~m - 1 },
+      { name:'rotor',       layout: ["1","e23","e31","e12"], condition:r=>r*~r - 1 },
+      { name:'line',        layout: ["e23","e31","e12","e01","e02","e03"], condition:l=>l*~l - 1 },
+      { name:'plane',       layout: ["e1","e2","e3","e0"], condition:p=>p*~p - 1 },
     ]}],
     "2DVGA":[2,0,0,{basis:["1","e1","e2","e12"], CSE:true }],
     "3DVGA":[3,0,0,{basis:["1","e1","e2","e3","e12","e31","e23","e123"], CSE:true }],
@@ -178,7 +188,7 @@ export default function Algebra(...args) {
   }
   
   // Setup coefficient operations. The GA implemented below uses the coefficient type for each of its
-  // coefficients and expects .add, .mul, .neg, .inv, .cse, .format methods to be available on the coefficients.
+  // coefficients and expects .add, .mul, .neg, .inv, .format methods to be available on the coefficients.
   var coefficient = rationalPolynomial;
   class symElement extends Array { constructor (...vals) { super(...vals); this.tp = options.types.length; } }; 
  
@@ -186,36 +196,145 @@ export default function Algebra(...args) {
   // Note that some of these (most notable inv and sqrt) are limited to Study numbers only!
   // @ts-ignore
   const allOperators = symbolicOperators(coefficient, options, contract, /**@type ArrayConstructor */(symElement));
-  const {gp, ip, lip, rip, op, dual, undual, reverse, involute, gradeInvolute, conjugate, add, sub, inv, abs, sqrt, grade, gradeOf, create, type} = allOperators;
-  const conditionCache = new WeakMap();
-  const conditionFunction = t => {
+  const {gp: gpRaw, ip, lip, rip, op, dual, undual, reverse: reverseRaw, involute, gradeInvolute, conjugate, add: addRaw, sub: subRaw, inv, abs, sqrt, grade, gradeOf, create, type} = allOperators;
+
+  ///////////////////////////////////////////////////////////////////////////////////////////
+  // Symbolic stages. When a product combines operands that depend on different inputs, a
+  // compound operand is kept together as a group (a 'stage') instead of being expanded.
+  // (e.g. in (a*b)*c the coefficients of a*b stay grouped, they are computed only once)
+  // A stage is opened again when it meets an operand that uses the same inputs, so that
+  // cancellations between them are still found.
+  ///////////////////////////////////////////////////////////////////////////////////////////
+
+  // The names of all inputs a symbolic value depends on.
+  const inputsOf = value=>{
+    const inputs = new Set(), seen = new Set();
+    const visit  = x=>{
+      if (typeof x === 'string') inputs.add(x);
+      else if (x && typeof x === 'object' && !seen.has(x)) {
+        seen.add(x);
+             if (x instanceof CoefficientNode) visit(x.base);
+        else if (Array.isArray(x))             x.forEach(visit);
+      }
+    };
+    visit(value);
+    return inputs;
+  };
+  const overlaps    = (a,b)=>[...a].some(x=>b.has(x));
+
+  // The stages that were created, and the inputs they depend on.
+  const stageInputs = new WeakMap();
+  var   hasStages   = false;
+
+  // Expand the stages in a coefficient that share inputs with the given set.
+  const expandStage = (value, inputs)=>{
+    if (!Array.isArray(value)) return value;
+    const selected   = v=>v instanceof CoefficientNode && stageInputs.has(v) && overlaps(stageInputs.get(v),inputs);
+    const contains   = p=>p.some(t=>t.slice(1).some(selected));
+    if (!contains(value[0]) && !value[1].some(([p])=>contains(p))) return value;
+    const polynomial = p=>p.reduce((sum,t)=>coefficient.add(sum, t.slice(1).reduce((product,v)=>coefficient.mul(product, selected(v)?expandStage(v.base,inputs):v), t[0])), 0);
+    return value[1].reduce((result,[p,n])=>coefficient.mul(result, coefficient.pow(polynomial(p),-n)), polynomial(value[0]));
+  };
+
+  // Turn the compound coefficients of a multivector into stages.
+  const groupStage = (value, inputs)=>reduceConstraints(value).map(c=>{
+    const grouped = coefficient.group(c), atom = Array.isArray(grouped) && grouped[0][0]?.[1];
+    if (atom instanceof CoefficientNode && atom.kind === 'group' && grouped !== c) { stageInputs.set(atom,inputs); hasStages = true; }
+    return grouped;
+  });
+
+  // Add staging to a binary operator. Only operators with group set create new stages.
+  const stageBinary = (operation, group)=>(a,b)=>{
+    if (!a || !b) return operation(a,b);
+    const compound = x=>x.some(c=>Array.isArray(c) && c[0].length > 1);
+    const ac = group && compound(a), bc = group && compound(b);
+    if (ac || bc || hasStages) {
+      const ai = inputsOf(a), bi = inputsOf(b);
+      if (hasStages) { a = a.map(c=>expandStage(c,bi)); b = b.map(c=>expandStage(c,ai)); }
+      if ((ac || bc) && ai.size && bi.size && !overlaps(ai,bi)) {
+        if (ac) a = groupStage(a,ai);
+        if (bc) b = groupStage(b,bi);
+      }
+    }
+    return operation(a,b);
+  };
+  const stagedGP = stageBinary(gpRaw,true), add = stageBinary(addRaw,false), sub = stageBinary(subRaw,false);
+
+  ///////////////////////////////////////////////////////////////////////////////////////////
+  // Value facts. Algebraic facts belong to symbolic values, independently of a named type.
+  // We remember which values are unit (x*~x = 1) and which are the inverse of another value.
+  // A fact holds a snapshot of its value, it is void as soon as that value was modified.
+  ///////////////////////////////////////////////////////////////////////////////////////////
+
+  const unitValues   = new WeakMap(), inverseValues = new WeakMap();
+  const sameValue    = (a,b)=>a===b || (a instanceof CoefficientNode && b instanceof CoefficientNode && a.key===b.key)
+                                    || (Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((x,i)=>sameValue(x,b[i])));
+  const isUnit       = value=>unitValues.has(value) && sameValue(value,unitValues.get(value));
+  const rememberUnit = value=>{ if (value && value.some(x=>x!==0)) unitValues.set(value,coefficient.clone(value)); return value; };
+  const inverseOf    = value=>{ const fact = inverseValues.get(value); return fact && sameValue(value,fact.value) ? fact.source : undefined; };
+  const copyFacts    = (source, target)=>{
+    if (isUnit(source)) rememberUnit(target);
+    const inverse = inverseOf(source);
+    if (inverse) inverseValues.set(target,{value:coefficient.clone(target),source:inverse});
+    return target;
+  };
+
+  // The reverse of a unit value is unit, and a value times its known inverse (or a unit value times its reverse) is one.
+  const reverse = a=>{ const r = reverseRaw(a); return isUnit(a)?rememberUnit(r):r; };
+  const gp      = (a,b)=>(isUnit(a) && isUnit(b) && sameValue(reverseRaw(a),b)) || (inverseOf(a) && sameValue(inverseOf(a),b)) || (inverseOf(b) && sameValue(inverseOf(b),a)) ? [1] : stagedGP(a,b);
+
+  ///////////////////////////////////////////////////////////////////////////////////////////
+  // Conditioned types. Types can declare an identity that holds for their elements. 
+  // (e.g. motor : m=>m*~m - 1). These are used as assumptions by the symbolic simplification.
+  ///////////////////////////////////////////////////////////////////////////////////////////
+
+  // The condition of a type, as a function on symbolic multivectors.
+  const conditionCache    = new WeakMap();
+  const conditionFunction = t=>{
     var f = conditionCache.get(t);
     if (!f) conditionCache.set(t, f = Element.inline(t.condition));
     return f;
   };
 
-  const freezeNormalized = (value, source) => {
-    if (!options._freeze) return value;
-    const baseType = type(value);
-    const frozenType = options.types.find(t=>t.condition && baseType && t.layout.length === baseType.layout.length && t.layout.every(b=>baseType.layout.includes(b)));
-    if (!frozenType) return value;
-    const key = frozenType.name + ':' + source.map(x=>coefficient.format(x)).join('|');
-    if (options._freeze.cache.has(key)) return options._freeze.cache.get(key);
-    var res = new options.symClasses[frozenType.name]();
-    frozenType.layout.forEach((b,i)=>{
-      const v = value[options.basis.indexOf(b)] || 0;
-      if (v === 0) {
-        res[options.basis.indexOf(b)] = 0;
-        return;
-      }
-      const name = '_f' + options._freeze.count++;
-      res[options.basis.indexOf(b)] = name;
-      options._freeze.names.push(name);
-      options._freeze.defs.push({ name, value:v });
-    });
-    const C = conditionFunction(frozenType)(res);
-    options._freeze.conditions.push(...(C?.filter ? C.filter(x=>x) : [C]));
-    options._freeze.cache.set(key, res);
+  // A normalized value only satisfies x*~x = 1. A conditioned type may be adopted for it only if its
+  // condition follows from that identity. (e.g. m*~m - 1 does, v*v + 1 does not). This is proven once
+  // per type, on a generic element and without any of the assumptions of the running compilation.
+  const unitProofs  = new WeakMap();
+  const unitImplies = t=>{
+    if (unitProofs.has(t)) return unitProofs.get(t);
+    const prevEvaluation = options._evaluation, prevConstraintRules = options._constraintRules;
+    options._evaluation = undefined; options._constraintRules = [];
+    try {
+      const X     = new options.symClasses[t.name]('a');                             // generic element of this type.
+      const unit  = subRaw(gpRaw(X, reverseRaw(X)), [1]).filter(x=>x!==0);           // x*~x - 1
+      const rules = coefficient.constraintRules(unit);
+      const C     = conditionFunction(t)(X);                                         // the condition of the type.
+      var proven  = rules.length > 0 && coefficient.reduceByRules(C?.filter ? Array.from(C) : [C], rules).every(c=>c===0);
+    } catch (e) { proven = false; } finally {
+      options._evaluation = prevEvaluation; options._constraintRules = prevConstraintRules;
+    }
+    unitProofs.set(t, proven);
+    return proven;
+  };
+
+  // Give a normalized value the conditioned type with the same layout, if there is one. Its coefficients are
+  // grouped, and the condition of the type becomes an assumption for the rest of this symbolic evaluation.
+  const refineNormalized = (value, source)=>{
+    if (!options._evaluation) return value;
+    const baseType    = type(value);
+    const refinedType = options.types.find(t=>t.condition && baseType && t.layout.length === baseType.layout.length && t.layout.every(b=>baseType.layout.includes(b)) && unitImplies(t));
+    if (!refinedType) return value;
+    // The same source always refines to the same value.
+    const key = refinedType.name + ':' + coefficient.key(source);
+    if (options._evaluation.cache.has(key)) return options._evaluation.cache.get(key);
+    var res = new options.symClasses[refinedType.name]();
+    refinedType.layout.forEach(b=>{ const i = options.basis.indexOf(b), v = value[i] || 0; res[i] = v === 0 ? 0 : coefficient.group(v); });
+    const C = conditionFunction(refinedType)(res), conditions = C?.filter ? Array.from(C).filter(x=>x) : [C];
+    options._evaluation.conditions.push(...conditions);
+    // The condition is an assumption for all following operators. (including another
+    // normalization of the same intermediate)
+    options._constraintRules = options._constraintRules.concat(coefficient.constraintRules(conditions));
+    options._evaluation.cache.set(key, res);
     return res;
   };
   
@@ -227,13 +346,36 @@ export default function Algebra(...args) {
   // names must not. GAmphetamine will only 'upcast' arguments called 'b', and always upcasts 'this'.
   //
   if (options.methods instanceof Function) options.methods = options.methods(allOperators);
-  const reduceConstraints = x => options._constraintRules && coefficient.reduceByRules ? coefficient.reduceByRules(x, options._constraintRules) : x;
-  const isOneScalar = x => x && x.find((z,i)=>i && z!==0) === undefined && coefficient.format(x[0]) === '1';
+
+  // Apply the assumptions of the running compilation. / Is a multivector the scalar one ?
+  const reduceConstraints = x=>options._constraintRules && coefficient.reduceByRules ? coefficient.reduceByRules(x, options._constraintRules) : x;
+  const isOneScalar       = x=>x && x.find((z,i)=>i && z!==0) === undefined && coefficient.format(x[0])+'' === '1';
+
+  // Group the compound coefficients of the input of a nonlinear operator. (not for study numbers,
+  // and not when constraints are active or roots and quotients are involved, those must stay visible)
+  const groupCompound = a=>!options._constraintRules?.length
+                        && a.some((x,i)=>i && i!==options.basis.length-1 && x !== 0)
+                        && a.some(x=>Array.isArray(x) && x[0].length > 1)
+                        && a.every(x=>!Array.isArray(x) || (!x[1].length && x[0].every(t=>t.every(f=>typeof f !== 'object' || f instanceof CoefficientNode && stageInputs.has(f)))))
+                        ? a.map(coefficient.group) : a;
+
+  // Normalization. a / sqrt(a*~a)
   const normalized = a=>{
-    const root = sqrt(reduceConstraints(gp(a,reverse(a))));
+    if (isUnit(a)) return a;
+    a = groupCompound(a);
+    const sq = reduceConstraints(gp(a,reverse(a)));
+    if (isOneScalar(sq)) return rememberUnit(a);
+    const root  = sqrt(sq);
     const iroot = root && inv(root);
-    return iroot && freezeNormalized(gp(iroot,a),a);
+    const scale = iroot && a.some((x,i)=>x!==0 && i!==0 && i!==options.basis.length-1) ? iroot.map(coefficient.group) : iroot;
+    // Below 6D a normalized k-vector is still a k-vector (odd function of it), the other grades
+    // vanish but can not cancel through the root. (n >= 5, lower dimensions never produce them)
+    const g = gradeOf(a), homogeneous = options.n >= 5 && a.every((x,i)=>x==0 || options.grades[i]==g);
+    const result = scale && refineNormalized(homogeneous ? grade(gp(scale,a),g) : gp(scale,a),a);
+    // Only the exact scalar/study root gives a unit fact. (not the general sqrt fallback)
+    return sq.every((x,i)=>x===0 || i===0 || i===options.basis.length-1) ? rememberUnit(result) : result;
   };
+
   options.methods = Object.assign((options.methods == undefined)?{}:options.methods,{
     // these basic methods are implemented fully symbolically and forwarded to all classes.
     // see symbolicOperators.js for their implementation.
@@ -241,16 +383,19 @@ export default function Algebra(...args) {
     // some extra methods are really just combinations of basic ones, but we create optimised versions.
     // these are executed symbolically, but can return undefined to rely on numerical fallbacks below.
     prj            : (a,b)=>gp(ip(a,b),reverse(b)),
-    rp             : (a,b)=>undual(op(dual(a),dual(b))),
+    rp             : (a,b)=>options.joinDirection < 0 ? undual(op(dual(b),dual(a))) : undual(op(dual(a),dual(b))),
     cp             : (a,b)=>gp([0.5],sub(gp(a,b),gp(b,a))),
-    norm           : a=>{ const sq = reduceConstraints(gp(a,reverse(a))); return isOneScalar(sq) ? [1] : sqrt(abs(sq)); },
+    norm           : a=>{ if (isUnit(a)) return [1]; const sq = reduceConstraints(gp(a,reverse(a))); return isOneScalar(sq) ? [1] : sqrt(abs(sq)); },
     normalized,
-    sqrt           : a=>sqrt(a),
+    sqrt           : a=>{ const r = sqrt(groupCompound(a)); return isUnit(a)?rememberUnit(r):r; },
     // The sandwich product with correct signs. (assumes a is either odd or even! - no spinors)
     //sw             : (a,b)=>sub(add(grade(gp(gp(a,gradeOf(a)%2==1?involute(b):b), reverse(a)),gradeOf(b)),b),ip(b,grade(ip( a, reverse(a) ),0))),
     //sw : (a,b)=>add(grade(gp(gp(a,gradeOf(a)%2==1?involute(b):b), reverse(a)),gradeOf(b)),gp(b,sub([1],grade(gp( a, reverse(a) ),0)))),
-    sw : (a,b)=>{
-      if (gradeOf(a)%2 == 1) return grade( gp(gp(a,involute(b)),reverse(a)) , gradeOf(b));  
+    sw : function sw(a,b) {
+      // Mixed grade b (e.g. an 'even' holding a line), sandwich each grade separately.
+      const gs = [...new Set(b.map((x,i)=>x?options.grades[i]:-1))].filter(g=>g>=0);
+      if (gs.length > 1) return gs.map(g=>sw(a,grade(b,g))).reduce((s,x)=>add(s,x));
+      if (gradeOf(a)%2 == 1) return grade( gp(gp(a,involute(b)),reverse(a)) , gradeOf(b));
       return grade(add((gp(gp(a,gradeOf(a)%2==1?involute(b):b), reverse(a))),gp(b,sub([1],grade(gp( a, reverse(a) ),0)))),gradeOf(b));
     },
     //sw             : (a,b)=>grade(gp(gp(a,gradeOf(a)%2==1?involute(b):b), reverse(a)),gradeOf(b)),
@@ -259,7 +404,7 @@ export default function Algebra(...args) {
        // no need to do this in 2D.
        if (options.n <= 3 || options.flat) return b;        
        // Bigger than 6DPGA, doing it in steps is actually more efficient.
-       if (options.n >= 7) return undefined;
+       if (options.n >= 8) return undefined;
        // set a camera to !(1e0 + 5e3 + 5e4 + ...).Normalized, and a camera plane to (1e3 + 1e4 + ...).
        const camera = create("vector", Array(options.n).fill( -(options.perspective??5) ));
        const plane  = create("vector", Array(options.n).fill( 1 ));
@@ -270,19 +415,30 @@ export default function Algebra(...args) {
        plane[options.basis.indexOf('e0')] = plane[options.basis.indexOf('e1')] = plane[options.basis.indexOf('e2')] = 0;
        // Now join and wedge with the camera and plane to be left with an mv in the e012 subspace
        var a2 = grade(gp(gp(a,gradeOf(b)%2==1?involute(b):b), reverse(a)),gradeOf(b)) 
+       // From 4DPGA on the transformed element is kept grouped, the projection is linear in its coefficients.
+       if (options.n >= 5) a2 = a2.map(x=>Array.isArray(x) && x[0].length > 1 ? coefficient.group(x) : x);
        return op(undual(op(camera, dual(a2))),plane);                            // (camera v a) ^ plane
     },
     // Some inverses are worked out symbolically (others are calculated numerically)
     inverse        : a=>{
+      if (isUnit(a)) return reverse(a);
+      // Scalar + nilpotent pseudoscalar has a direct inverse.
+      if (options.n===4 && options.r===1 && a.every((x,i)=>x===0 || i===0 || i===a.length-1)) return inv(a);
+      a = groupCompound(a);
       const sq = reduceConstraints(gp(a,reverse(a))), gsq = gradeOf(sq), t=type(sq);
       // If multiplying with the reverse produces a scalar, the inverse is trivial. (e.g. all blades)
       if (gsq == 0) return gp( reverse(a), inv(sq) ); 
+      // Below 6D, a*~a of an even or odd element is a generalized study number with a closed form inverse.
+      // (a homogeneous element keeps its grade, as in normalized, other grades vanish but do not cancel)
+      if (options.n >= 5) { const isq = inv(sq), g = gradeOf(a); if (isq) return a.every((x,i)=>x==0 || options.grades[i]==g) ? grade(gp( reverse(a), isq ),g) : gp( reverse(a), isq ); }
       // In 3D, a*rev(a)*inv(a) is always scalar, with again a trivial inverse.
       if (options.n <= 3) { var adjugate = gp(reverse(a),involute(sq)); return gp(adjugate, inv(gp(a, adjugate))); }
       // In 4D, a similar construction is possible, but often only needed for general mv's
       if (options.n === 4) { 
         // in many cases, the product a*rev(a) will be a study number, still easy to invert.
-        if (t.name == 'study' && options.r==1) return gp( inv(sq), reverse(a) ); 
+        if (t.name == 'study' && options.r==1) {
+          return gp(reverse(a), inv(sq).map(coefficient.group));
+        }
         // else, use a custom involution to find the adjugate.
         var adjugate = gp(conjugate(a), gradeInvolute(gradeInvolute( gp(a,conjugate(a)), 3), 4) ); 
         return gp(adjugate, inv(gp(a, adjugate))); 
@@ -290,6 +446,15 @@ export default function Algebra(...args) {
       return undefined; // will be resolved numerically.
     },
   });
+
+  // Remember inverses, also through symbolic casts. Both sides are snapshots, so the
+  // fact is void as soon as either value is modified.
+  const inverse = options.methods.inverse;
+  options.methods.inverse = a=>{
+    const result = inverse(a);
+    if (result?.some(x=>x!==0) && a.some(x=>x!==0)) inverseValues.set(result,{value:coefficient.clone(result),source:coefficient.clone(a)});
+    return result;
+  };
 
   ///////////////////////////////////////////////////////////////////////////////////////////
   // Symbolic Classes Setup
@@ -313,7 +478,7 @@ export default function Algebra(...args) {
     }));
   };
   const upSym   = b=>{ if (typeof b == 'number' || typeof b == 'string') b=[b,...Array(2**options.n-1).fill(0)]; if (!(b instanceof Array)) b=toSym(b); return b;  }
-  const downSym = r=>{ if (r===undefined) return r; var t = type(r); var res = new options.symClasses[t.name](); res.splice(0,res.length, ...r); return res; }
+  const downSym = r=>{ if (r===undefined) return r; var t = type(r); var res = new options.symClasses[t.name](); res.splice(0,r.length, ...r); return copyFacts(r,res); }
 
   // Symbolic classes. A matching symbolic class is made for each type. When numeric and symbolic multivectors are combined,
   // the result will always be symbolic, and stored flat. (although it will retain valid typing).
@@ -331,7 +496,7 @@ export default function Algebra(...args) {
     // fallback to static functions if symbolic support is limited or slow. This happens when you ask things like complex inverses where the
     // default strategy is to fall back to numerical methods.   
       Object.entries(options.methods).forEach(([m,f])=>{
-        const vars = f.toString().match(/\((.*?)\)[={ ]|(.*?)=/).filter(x=>x).pop().split(',').map(x=>x.trim());
+        const vars = f.toString().match(/^[^(=]*\((.*?)\)[={ ]|(.*?)=/).filter(x=>x).pop().split(',').map(x=>x.trim());
         c.prototype[m] = f.length == 2 && vars[1] == 'b' ? function(b) { var r = f( this, upSym(b) ); if (r===undefined) r=Element[m]( this, upSym(b) ); return downSym(r);  }:
                                           f.length == 2  ? function(b) { var r = f( this, b ); if (r===undefined) r=Element[m]( this, b ); return downSym(r);  }
                                                          : function()  { var r = f( this ); if (r===undefined) r=Element[m]( this ); return downSym(r);  }
@@ -376,33 +541,44 @@ export default function Algebra(...args) {
           let storageIndex = 0;
           return ${JSON.stringify(x.layout.map(x=>x=='1'?'':formatBasis(x)))}.reduce((s,blade,i)=>{
             const value = fixed[i] || this[storageIndex++];
-            if (Math.abs(value) > ${10**-options.printPrecision}) s += (s&&' + ') + value.toFixed(${options.printPrecision}).replace(/\.0+$/,'') + blade;
+            if (Math.abs(value) > ${10**-options.printPrecision}) s += (s&&' + ') + +value.toFixed(${options.printPrecision}) + blade;
             return s;
-          }, '').replace(/\.000e|0+e/g,'e').replace(/[+] -/g,'- ')||0;
+          }, '').replace(/\\.000e|0+e/g,'e').replace(/[+] -/g,'- ')||0;
         }
       }`)(Element);
     // Add type indexes for the lookup tables. 
     c.prototype.tp = i;
     // Custom grade involution
-    c.prototype.gradeInvolute = function (g) { return this.map((c,i)=> x.layout[i].length-1 == g ? -c : c); }
-    // Add getters/setters for basis blades.
+    const stored = x.layout.filter((_,j)=>!x.fixed?.[j]);
+    c.prototype.gradeInvolute = function (g) { return this.map((c,i)=> stored[i].length-1 == g ? -c : c); }
+    // Add getters/setters for basis blades. Types with fixed coefficients do not store those, so map
+    // layout positions to storage positions, and return the constant for fixed blades.
     options.basis.forEach((blade, bi)=>{
       if (options.n > 5 && bi > 6) return;
       const basis_in_layout = x.layout.indexOf(blade);
       if (basis_in_layout >= 0) {
+        const fixedValue = x.fixed?.[basis_in_layout];
+        const si = stored.indexOf(blade);
         if (blade == "1" && i == 0)  Object.defineProperty(c.prototype, "s", {
           get: function() { return this; },
           set: function(value) { throw(new Error('Cannot write scalar value of scalar like this.')); }
         });
-        else {
-          Object.defineProperty(c.prototype, blade==="1"?"s":blade, {
-            get: function() { return this[basis_in_layout]; },
-            set: function(value) { this[basis_in_layout] = value; }
-          }); 
+        else if (fixedValue) {
+          const fixedSet = sign=>function(value) { if (value != sign * fixedValue) throw(new Error(`[${blade}] blade is fixed to ${fixedValue} in type [${x.name}]`)); };
+          Object.defineProperty(c.prototype, blade==="1"?"s":blade, { get: function() { return fixedValue; }, set: fixedSet(1) });
           if (blade != options.naturalBasis[bi]) Object.defineProperty(c.prototype, blade==="1"?"s":options.naturalBasis[bi], {
-            get: function() { return options.basisPermutation[bi] * this[basis_in_layout]; },
-            set: function(value) { this[basis_in_layout] = options.basisPermutation[bi] * value; }
-          }); 
+            get: function() { return options.basisPermutation[bi] * fixedValue; },
+            set: fixedSet(options.basisPermutation[bi])
+          });
+        } else {
+          Object.defineProperty(c.prototype, blade==="1"?"s":blade, {
+            get: function() { return this[si]; },
+            set: function(value) { this[si] = value; }
+          });
+          if (blade != options.naturalBasis[bi]) Object.defineProperty(c.prototype, blade==="1"?"s":options.naturalBasis[bi], {
+            get: function() { return options.basisPermutation[bi] * this[si]; },
+            set: function(value) { this[si] = options.basisPermutation[bi] * value; }
+          });
         }
       } else Object.defineProperty(c.prototype, blade == "1"?"s":blade, {
           get: function() { return 0; },
@@ -437,14 +613,50 @@ export default function Algebra(...args) {
     return adjU.gp(Uk);
   };
 
+  // Normalization fallback, used when x*~x is not a study number. Returns (x*~x)^(-1/2) * x, with
+  // x*~x = s0 t. t^(-1/2) is found with the coupled (stable) Newton-Schulz iteration
+  // T = (3 - ZY)/2, Y = YT, Z = TZ, starting from Y = t, Z = 1. It only multiplies, and is exact
+  // after a few steps for nilpotent parts (PGA ideal parts). The residual need not drop every step, so we
+  // keep the iterate with the smallest residual.
+  Element.normalized = function(x) {
+    if (x === undefined) return x;
+    const s = x.gp(x.reverse()), s0 = typeof s === 'number' ? s : s.s;
+    if (typeof s === 'number' || s.every((c,i)=>i===0 || Math.abs(c) <= 1e-7 * Math.abs(s0))) return x.gp(1/Math.sqrt(Math.abs(s0)));
+    // Below 6D, x*~x = a + B with B*B = b a scalar (a generalized study number), with closed form
+    // sqrt(a + B) = c + B/2c, c = sqrt((a + sqrt(a*a - b))/2), and (c + D)^-1 = (c - D)/(c*c - D*D).
+    const sg = Math.sign(s0), a = Math.abs(s0), B = s.gp(sg).sub(a), BB = B.gp(B), b = typeof BB === 'number' ? BB : BB.s;
+    if (typeof BB === 'number' || BB.every((c,i)=>i===0 || Math.abs(c) <= 1e-6 * Math.max(a*a, Math.abs(b)))) {
+      const c = Math.sqrt((a + Math.sqrt(a*a - b))/2), D = B.gp(1/(2*c));
+      return D.gp(-1).add(c).gp(1/(c*c - b/(4*c*c))).gp(x);
+    }
+    const t = s.gp(1/s0), residual = Z=>Z.gp(t).gp(Z).sub(1).reduce((m,c)=>Math.max(m,Math.abs(c)),0);
+    let Y = t, Z = t.sub(t).add(1), best = Z, bestRes = residual(Z);
+    for (let k=0; k<50 && bestRes > 1e-6; ++k) {
+      const T = Z.gp(Y).gp(-0.5).add(1.5);
+      Y = Y.gp(T); Z = T.gp(Z);
+      const res = residual(Z);
+      if (!(res < 1e6)) break;            // diverging (or NaN), x is not normalizable this way.
+      if (res < bestRes) { best = Z; bestRes = res; }
+    }
+    return best.gp(1/Math.sqrt(Math.abs(s0))).gp(x);
+  };
+
   // Grade selection
+  // (layout positions of fixed coefficients are not stored, read their constant value instead)
+  const layoutValue = (x,blade)=>{
+    const t = options.types[x.tp], i = t.layout.indexOf(blade);
+    if (i < 0) return 0;
+    if (t.fixed?.[i]) return t.fixed[i];
+    return x[t.layout.slice(0, i).filter((_, j)=>!t.fixed?.[j]).length] ?? 0;
+  }
   Element.prototype.grade = function(n) {
-    return new options.classes[options.types[n].name](...options.types[n].layout.map(x=>this[options.types[this.tp].layout.indexOf(x)]).map(x=>x===undefined?0:x));
+    const t = options.types[n];
+    return new options.classes[t.name](...t.layout.filter((_, i)=>!t.fixed?.[i]).map(x=>layoutValue(this, x)));
   }
 
   // Camera projection fallback (faster in high-d spaces)
-  if (options.n >= 7) {
-    const camera = new options.classes[options.types[1].name]().fill( options.perspective??5 );
+  if (options.n >= 8) {
+    const camera = new options.classes[options.types[1].name]().fill( -(options.perspective??5) );   // (same camera as the symbolic cprj)
     const plane  = new options.classes[options.types[1].name]().fill( 1 );
     const vecTmp = new options.classes[options.types[1].name]();
     const bivTmp = new options.classes[options.types[2].name]();
@@ -513,6 +725,7 @@ export default function Algebra(...args) {
   }
   
   // Exp
+  //@ts-ignore
   ElementN.prototype.exp = function() { return Math.E**Number(this); }
   Element.prototype.exp = function() {
     var w = this.grade(2).op(this.grade(2));
@@ -560,29 +773,41 @@ export default function Algebra(...args) {
     const count = func.length;
     tp = tp.map( tp => (tp instanceof symElement)?tp : tp.tp??tp );
     if (tp[1] === undefined) tp[1] = 0;
-    const symArgs = symvars.slice(0, count).map((x,i)=>tp[i] instanceof symElement?tp[i]:x[tp[i]]);
+    const symArgs = symvars.slice(0, count).map((x,i)=>tp[i] instanceof symElement?tp[i]:x[tp[i]]).map(arg=>{
+      // Symbolic callbacks may mutate their arguments, so they get a copy.
+      const copy = new arg.constructor();
+      copy.splice(0,copy.length,...coefficient.clone(arg));
+      return copyFacts(arg,copy);
+    });
+    // Tell the coefficient compiler which input, and which basis blade of it, every symbol stands for.
+    // (collected up front, the symbolic callback may mutate its arguments)
+    const inputs = new Map();
+    symArgs.forEach((arg,k)=>arg.forEach((x,i)=>{ if (typeof x === 'string' && !inputs.has(x)) inputs.set(x, [k,i]); }));
     const inputTypes = symArgs.map((arg,i)=>tp[i] instanceof symElement ? options.types.find(t=>t.name === arg.constructor.name) : options.types[tp[i]]);
     symArgs.forEach((x,i)=>comment+='  // '+inputTypes[i]?.layout?.map?.((b,i)=>(x[ options.basis.indexOf(b) ]+'')?.replace?.(/[\[\]]/g,'')+(b==1?'':formattedBasis[options.basis.indexOf(b)])).join(' + ')+'\n');
 
-    let constraintRules = coefficient.constraintRules ? coefficient.constraintRules(symArgs.flatMap((arg,i)=>{
+    // The conditions of the input types are assumptions of the symbolic evaluation.
+    let conditions = symArgs.flatMap((arg,i)=>{
       const t = inputTypes[i];
       if (!t?.condition) return [];
       const C = conditionFunction(t)(arg);
       return C?.filter ? C.filter(x=>x) : [C];
-    })) : [];
+    });
+    let constraintRules = coefficient.constraintRules ? coefficient.constraintRules(conditions) : [];
 
     // perform symbolic operation.
-    const prevFreeze = options._freeze, prevConstraintRules = options._constraintRules;
-    options._freeze = { count:0, names:[], defs:[], conditions:[], cache:new Map() };
+    const prevEvaluation = options._evaluation, prevConstraintRules = options._constraintRules;
+    options._evaluation = { conditions:[], cache:new Map() };
     options._constraintRules = constraintRules;
     try {
-      var AB = func( ...symArgs ); //(count==1)?func(A[tp[0]]):func(A[tp[0]],B[tp[1]]);
+      var AB = coefficient.withContext(()=>func(...symArgs));
     } finally {
-      var freeze = options._freeze;
-      options._freeze = prevFreeze;
+      var evaluation = options._evaluation;
+      options._evaluation = prevEvaluation;
       options._constraintRules = prevConstraintRules;
     }
-    if (freeze.conditions.length && coefficient.constraintRules) constraintRules = constraintRules.concat(coefficient.constraintRules(freeze.conditions));
+    if (evaluation.conditions.length && coefficient.constraintRules) constraintRules = constraintRules.concat(coefficient.constraintRules(evaluation.conditions));
+    const proofRules = coefficient.proofRules ? coefficient.proofRules(conditions.concat(evaluation.conditions)) : [];
 
     // Support fallback. If the symbolic function above yielded undefined, fallback
     // to numerical methods where available and link the fallback.
@@ -606,550 +831,43 @@ export default function Algebra(...args) {
       if (!t?.condition || !fitsType(t, X)) return false;
       var C = conditionFunction(t)(asType(t, X));
       if (constraintRules.length && coefficient.reduceByRules) C = coefficient.reduceByRules(C, constraintRules);
-      return (C?.filter ? C : [C]).every(c=>c===0);
+      C = C?.filter ? Array.from(C) : [C];
+      return C.every(c=>c===0) || proofRules.length > 0 && coefficient.vanishes(C, proofRules);
     };
     
     // figure out outuput type
     var outputType = type(AB)||{name:'undefined', layout:[]};
     outputType = options.types.find(t=>t.condition && t.layout.length === outputType.layout.length && conditionProves(t, AB)) || outputType;
-    comment += '  // -> ' + outputType.layout.map( (x,i) => (symvars[0]?.[options.types.indexOf(outputType)]?.[options.basis.indexOf(x)]??'')?.replace?.('a','r')?.replace?.(/\[|\]/g,'') + (x=='1'?'': formattedBasis[options.basis.indexOf(x)])).join(' + ')+'\n';
+    comment += '  // -> ' + outputType.layout.map( (x,i) => {
+      var v = symvars[0]?.[options.types.indexOf(outputType)]?.[options.basis.indexOf(x)]??'';
+      return (typeof v === 'string' ? v.replace('a','r').replace(/\[|\]/g,'') : v) + (x=='1'?'': formattedBasis[options.basis.indexOf(x)]);
+    }).join(' + ')+'\n';
     if (!options.precompile && options.debug) console.log('compile',name,'for',(options.types[tp[0]]||tp[0]).name,count==1?'':(options.types[tp[1]]||tp[1]).name, '->', outputType.name);
     
     // reduce expression to output type
     var expr = outputType.layout.filter((x,i)=>outputType.fixed==undefined || outputType.fixed[i]==0).map(x=>AB[options.basis.indexOf(x)] ?? 0);
     
-    // CSE. The square-sum completion inside the coefficient CSE is a structural
-    // gamble whose true cost is only visible after formatting and string-level
-    // post-processing — so when it fires, run the whole CSE chain both ways and
-    // keep the cheaper result.
-    var cseExcluded = ['sqrt'];
-    const exprOrig = expr, freezeOrig = freeze.defs.map(d=>d.value);
-    const doCSE = options.CSE && outputType.name!=='undefined' && !cseExcluded.includes(name);
-    const runCSEChain = (cseOpts) => {
-      // the coefficient CSE mutates its input in place; clone only when it will run.
-      var prelude = [], expr = doCSE ? JSON.parse(JSON.stringify(exprOrig)) : exprOrig;
-      var freezePrelude = [], freezeAssigns = [], completed = false;
-      if (freeze.defs.length) {
-        var freezeExpr = doCSE ? JSON.parse(JSON.stringify(freezeOrig)) : freezeOrig;
-        if (doCSE) {
-          var fr = coefficient.cse.call(coefficient, freezeExpr, [], [
-            2,...tp[0] instanceof symElement?tp[0]:symvars[0][tp[0]],
-            ...tp[1] instanceof symElement?tp[1]:symvars[1][tp[1]],
-          ].filter(x=>x && x!==1), cseOpts);
-          [freezePrelude, freezeExpr] = fr;
-          completed = !!fr.completed;
-        }
-        freezeExpr = freezeExpr.map(x=>coefficient.format(x));
-        if (options.CSE && coefficient.postprocessCSE) [freezePrelude, freezeExpr] = coefficient.postprocessCSE(freezePrelude, freezeExpr);
-        freezeAssigns = freeze.defs.map((d,i)=>d.name + '=' + freezeExpr[i]);
-        const freezeNames = new Map(freezePrelude.map((p,i)=>[/^\s*([A-Za-z_]\w*)=/.exec(p)?.[1], '_fz' + i]).filter(x=>x[0]));
-        const renameFreeze = s => [...freezeNames].reduce((r,[a,b])=>r.replace(new RegExp('\\b' + a + '\\b','g'), b), s);
-        freezePrelude = freezePrelude.map(renameFreeze);
-        freezeAssigns = freezeAssigns.map(renameFreeze);
-      }
-      if (doCSE) {
-        var r = coefficient.cse.call(coefficient, expr, [],  [
-          2,...tp[0] instanceof symElement?tp[0]:symvars[0][tp[0]],
-          ...tp[1] instanceof symElement?tp[1]:symvars[1][tp[1]],
-          ...freeze.names,
-           ].filter(x=>x && x!==1), cseOpts);
-        [prelude, expr] = r;
-        completed = completed || !!r.completed;
-      }
-      if (freezeAssigns.length) prelude.unshift(...freezePrelude, ...freezeAssigns);
-      expr = expr.map(x=>coefficient.format(x));
-      if (options.CSE && coefficient.postprocessCSE) [prelude, expr] = coefficient.postprocessCSE(prelude, expr);
-      return { prelude, expr, completed };
-    };
-    var chosen = runCSEChain({ complete: true });
-    if (chosen.completed) {
-      const cost = c => coefficient.opCost(c.prelude.join(';') + ';' + c.expr.join(';'));
-      const without = runCSEChain({ complete: false });
-      if (cost(without) <= cost(chosen)) chosen = without;
-    }
-    /** @type any */
-    var prelude = chosen.prelude;
-    var expr = chosen.expr;
-
-    // prefetch coefficients. (make exceptions for add and sub where its never a win)
-    const prefetch = options.prefetch && name!='add' && name!='sub' && name!='reverse' && name!='dual' && name!='involute';
-    var prefetched;
-    if (prefetch){
-      // Collect all candidate input coefficient aliases (e.g. a0=a[0])
-      var candidates = tp.map((x,i)=>x==0?[]:x instanceof symElement?[...x].filter(x=>isNaN(x)).map(x=>x.replace(/\[|\]/g,'')+'='+x):[...symvars[i][tp[i]]].filter(x=>x.replace).map(x=>x.replace(/\[|\]/g,'')+'='+x)).flat();
-      // Count uses of each candidate across expressions + CSE prelude to determine which to prefetch
-      var csePrelude = prelude.map(x=>x.replace(/\[|\]/g,'')).join(' ');
-      var allExprs = expr.join(' ');
-      prefetched = new Set();
-      var cseStrs = prelude.map(x=>x.replace(/\[|\]/g,''));
-      candidates = candidates.filter(x=>{
-        const vname = x.split('=')[0], orig = x.split('=')[1];
-        const bracketed = orig.replace(/[\[\]]/g, m => '\\' + m);
-        const exprUses = (allExprs.match(new RegExp(bracketed + "(?!\\d)", "g"))||[]).length;
-        const preludeUses = (csePrelude.match(new RegExp(vname + "\\b", "g"))||[]).length;
-        if (exprUses + preludeUses > 1) { prefetched.add(vname); return true; }
-        // Single-use in CSE prelude only: inline bracketed form into prelude strings
-        if (preludeUses) cseStrs = cseStrs.map(s => s.replace(new RegExp(vname + "\\b", "g"), orig));
-        return false;
-      });
-      // Build prelude: multi-use input coefficients + CSE temporaries
-      prelude = [ ...candidates, ...cseStrs ];
-      // Filter out prelude entries not used anywhere
-      prelude = prelude.filter(x=>{
-        const vname = x.split('=')[0].replace(/[\n\r ]/g,'');
-        const used = expr.find(e=>(e+'').replace(/[\[\]]/g,'').match( new RegExp(vname + "\\b") ));
-        const used2 = (prelude.join(' ').match(new RegExp( vname.replace("[","").replace("]","")+"\\b", "g"))||[]).length - 1;
-        return used || used2;
-      })
-    }
-
-    const hoistReciprocals = () => {
-      var rootBodies = new Map();
-      prelude.forEach(entry => {
-        var m = /^([_A-Za-z]\w*)=\(([^()]+)\)\*\*(?:\.5|0\.5)$/.exec(('' + entry).trim());
-        if (m) rootBodies.set(m[1], m[2]);
-      });
-      prelude = prelude.map(entry => {
-        var m = /^([_A-Za-z]\w*)=([_A-Za-z]\w*)\*\(([^()]+)\)$/.exec(('' + entry).trim());
-        if (!m || rootBodies.get(m[2]) !== m[3] || (m[3].match(/[+]/g)||[]).length < 2) return entry;
-        return m[1] + '=' + m[2] + '*' + m[2] + '*' + m[2];
-      });
-      // Numerators may contain one level of nested parens, e.g. (x+a*(y+z))/(D).
-      var numPat = '\\(((?:[^()]|\\([^()]*\\))+)\\)';
-      var texts = [...prelude, ...expr.map(e=>''+e)], counts = new Map();
-      var scan = s => (''+s).replace(new RegExp(numPat + '\\/\\(([^()]+)\\)', 'g'), (m,n,d) => (counts.set(d, (counts.get(d)||0)+1), m));
-      texts.forEach(scan);
-      var entries = [...counts].filter(([d,c])=>c>1 && !/[/?]/.test(d));
-      var defs = new Map(prelude.map(e => /^([_A-Za-z]\w*)=(.+)$/.exec(('' + e).trim())).filter(Boolean).map(m => [m[1], m[2]]));
-      var numeric = new Map();
-      entries = entries.filter(([d])=>{
-        var n = Number(defs.get(d) ?? d);
-        if (Number.isFinite(n) && n !== 0 && n+'' === d) { numeric.set(d, 1/n+''); return false; }
-        if (Number.isFinite(n) && n !== 0 && n+'' === defs.get(d)) { numeric.set(d, 1/n+''); return false; }
-        return true;
-      });
-      if (numeric.size) {
-        var applyNumeric = s => [...numeric].reduce((r,[d,v]) => r.replace(new RegExp(numPat + '/\\(' + d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\)', 'g'), (m,n) => (/[+-]/.test(n) ? '('+n+')' : n)+'*'+v), ''+s);
-        prelude = prelude.map(applyNumeric);
-        expr = expr.map(applyNumeric);
-      }
-      if (!entries.length) return;
-      var recips = entries.map(([d],i)=>['_iv'+i,d]);
-      var recipName = new Map(recips.map(([v,d]) => [d, v]));
-      var cubeRoot = d => {
-        var body = defs.get(d), m3 = body && /^([_A-Za-z]\w*)\*\1\*\1$/.exec(body);
-        if (m3 && recipName.get(m3[1])) return m3[1];
-        var m = body && /^([_A-Za-z]\w*)\*([_A-Za-z]\w*)$/.exec(body);
-        if (!m) return;
-        var a = defs.get(m[1]) === m[2] + '*' + m[2] ? m[2] : defs.get(m[2]) === m[1] + '*' + m[1] ? m[1] : undefined;
-        return a && recipName.get(a) ? a : undefined;
-      };
-      var sqRoot = d => {
-        var m = /^([_A-Za-z]\w*)\*\1$/.exec(defs.get(d) || d);
-        return m && recipName.get(m[1]) ? m[1] : undefined;
-      };
-      // Unwrap negated pure-product numerators so product extraction can share the
-      // tail products: +(-a0*t0)*_iv1 -> -a0*t0*_iv1.
-      var unwrapNeg = s => (''+s).replace(/(^|[+=(])\(-((?:[A-Za-z_][\w\[\]]*)(?:\*[A-Za-z_][\w\[\]]*)*)\)/g, (m,pre,prod) => (pre==='+' ? '-' : pre+'-')+prod);
-      var apply = s => unwrapNeg(recips.reduce((r,[v,d]) => r.replace(new RegExp(numPat + '/\\(' + d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\)', 'g'), (m,n) => (/[+-]/.test(n) ? '('+n+')' : n)+'*'+v), ''+s));
-      var emittedRecips = new Set();
-      prelude = [...prelude.map(apply), ...recips.map(([v,d])=>{
-        var r = cubeRoot(d), iv = r && recipName.get(r);
-        var s = sqRoot(d), iv2 = s && recipName.get(s);
-        // A power may be encountered before its root; retain the division in that case.
-        var body = r && emittedRecips.has(iv) ? iv + '*' + iv + '*' + iv
-                 : s && emittedRecips.has(iv2) ? iv2 + '*' + iv2 : '1/(' + d + ')';
-        emittedRecips.add(v);
-        return v + '=' + body;
-      })];
-      expr = expr.map(apply);
-      var splitNormalizedCubes = () => {
-        var defs = new Map(prelude.map(e => /^([_A-Za-z]\w*)=(.+)$/.exec(('' + e).trim())).filter(Boolean).map(m => [m[1], m[2]]));
-        var alias = new Map([...defs].filter(([,b])=>/^[a-h]\[\d+\]$/.test(b)).map(([n,b])=>[b,n]));
-        var atom = /^[_A-Za-z]\w*$/;
-        var splitTerms = s => (s.match(/[+-]?[^+-]+/g)||[]).map(p=>({ sign:p[0]==='-'?-1:1, body:(p[0]==='-'||p[0]==='+')?p.slice(1):p })).filter(t=>t.body);
-        var expand = s => {
-          var out = [];
-          for (var t of splitTerms(s)) {
-            var acc = [{ sign:t.sign, factors:[] }];
-            for (var f of t.body.split('*')) {
-              var body = defs.get(f);
-              var parts = body && !/[()/]/.test(body) && /[+-]/.test(body) ? expand(body) : [{ sign:1, factors:[alias.get(f) || f] }];
-              var next = [];
-              for (var a of acc) for (var p of parts) next.push({ sign:a.sign*p.sign, factors:[...a.factors, ...p.factors] });
-              acc = next;
-              if (acc.length > 32) return null;
-            }
-            out.push(...acc);
-          }
-          return out;
-        };
-        var key = factors => factors.slice().sort().join('*');
-        var addPoly = (poly, factors, coeff) => {
-          var k = key(factors), v = (poly.get(k)||0) + coeff;
-          v ? poly.set(k, v) : poly.delete(k);
-        };
-        var polyOf = s => {
-          var ex = expand(s);
-          if (!ex) return null;
-          var poly = new Map();
-          for (var t of ex) {
-            if (!t.factors.every(f=>atom.test(f))) return null;
-            addPoly(poly, t.factors, t.sign);
-          }
-          return poly;
-        };
-        var squareRoot = name => {
-          var m = defs.get(name)?.match(/^([_A-Za-z]\w*)\*\1$/);
-          return m && m[1];
-        };
-        var bodyOf = poly => [...poly].sort((a,b)=>a[0].localeCompare(b[0])).map(([k,c],i)=>{
-          var sign = c < 0 ? '-' : (i ? '+' : '');
-          return sign + (Math.abs(c) === 1 ? k : Math.abs(c) + '*' + k);
-        }).join('');
-        var usedNames = new Set(prelude.map(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1]).filter(Boolean));
-        var nextName = () => { var i = 0, n; do n = '_ns' + i++; while (usedNames.has(n)); usedNames.add(n); return n; };
-        var helper = new Map(), helpers = [];
-        var getHelper = body => {
-          var name = helper.get(body);
-          if (!name) { name = nextName(); helper.set(body, name); helpers.push(name + '=' + body); }
-          return name;
-        };
-        var cube = new Map([...defs].filter(([,b])=>/^([_A-Za-z]\w*)\*\1\*\1$/.test(b)).map(([n,b])=>[n, b.match(/^([_A-Za-z]\w*)/)[1]]));
-        var recipRoot = name => {
-          var body = defs.get(name);
-          var direct = /^1\/\(([_A-Za-z]\w*)\)$/.exec(body || '')?.[1];
-          if (direct) return direct;
-          var c = cube.get(name);
-          return c && recipRoot(c);
-        };
-        var rewrite = e => (''+e).replace(/^\(([^()]+)\)\*([_A-Za-z]\w*)$/, (match, num, iv3) => {
-          var iv0 = cube.get(iv3), root = recipRoot(iv0), rootBody = root && rootBodies.get(root);
-          if (!rootBody) return match;
-          var roots = rootBody.split('+').map(squareRoot);
-          if (roots.length < 3 || roots.some(x=>!x)) return match;
-          var poly = polyOf(num);
-          if (!poly) return match;
-          var atoms = [...new Set([...poly.keys()].flatMap(k=>k.split('*')))];
-          for (var base of atoms) {
-            var present = roots.filter(r => poly.get(key([r,r,base])) === 1).length;
-            if (present < roots.length - 1) continue;
-            var residual = new Map(poly);
-            roots.forEach(r => addPoly(residual, [r,r,base], -1));
-            if (!residual.size || [...residual.values()].some(c=>Math.abs(c)!==1)) continue;
-            var common = atoms.find(f => [...residual.keys()].every(k => k.split('*').includes(f)));
-            if (!common) continue;
-            var q = new Map();
-            for (var [k,c] of residual) {
-              var parts = k.split('*'), idx = parts.indexOf(common);
-              if (idx < 0) return match;
-              parts.splice(idx, 1);
-              addPoly(q, parts, c);
-            }
-            var qBody = bodyOf(q);
-            if (!qBody) continue;
-            if (qBody[0] === '-') {
-              q = new Map([...q].map(([k,c])=>[k,-c]));
-              qBody = bodyOf(q);
-              return base + '*' + iv0 + '-' + common + '*' + getHelper(qBody) + '*' + iv3;
-            }
-            return base + '*' + iv0 + '+' + common + '*' + getHelper(qBody) + '*' + iv3;
-          }
-          return match;
-        });
-        prelude = prelude.map(entry => {
-          var m = /^([_A-Za-z]\w*)=(.+)$/.exec(('' + entry).trim());
-          return m ? m[1] + '=' + rewrite(m[2]) : entry;
-        });
-        expr = expr.map(rewrite);
-        if (helpers.length) prelude.push(...helpers);
-      };
-      splitNormalizedCubes();
-      var hoistLateProducts = () => {
-        var usedNames = new Set(prelude.map(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1]).filter(Boolean));
-        var nextName = () => { var i = 0, n; do n = '_np' + i++; while (usedNames.has(n)); usedNames.add(n); return n; };
-        var count = new Map(), chain = /[_A-Za-z]\w*(?:\[\d+\])?(?:\*[_A-Za-z]\w*(?:\[\d+\])?)+/g;
-        [...prelude, ...expr].forEach(s => {
-          for (var m of (('' + s).match(chain)||[])) {
-            var parts = m.split('*');
-            for (var i = 0; i < parts.length - 1; i++) {
-              var prod = parts[i] + '*' + parts[i + 1];
-              count.set(prod, (count.get(prod)||0)+1);
-            }
-          }
-        });
-        var products = [...count].filter(([,n])=>n>1).sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0]));
-        for (var [prod] of products) {
-          var name = nextName(), esc = prod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          var re = new RegExp('(?<![_A-Za-z0-9\\]])' + esc + '(?![_A-Za-z0-9\\[])', 'g');
-          var deps = prod.split('*');
-          var depIndex = Math.max(...deps.map(d => prelude.findIndex(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1] === d)));
-          var firstUse = prelude.findIndex(e => re.test('' + e));
-          re.lastIndex = 0;
-          var insertAt = firstUse >= 0 ? Math.max(depIndex + 1, firstUse) : prelude.length;
-          prelude.splice(insertAt, 0, name + '=' + prod);
-          for (var i = insertAt + 1; i < prelude.length; i++) prelude[i] = ('' + prelude[i]).replace(re, name);
-          expr = expr.map(s => ('' + s).replace(re, name));
-        }
-      };
-      hoistLateProducts();
-    };
-    if (options.reciprocalHoist) hoistReciprocals();
-
-    const inlineResultAliases = () => {
-      const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const defs = prelude.map((src,i)=>{
-        const p = src.indexOf('=');
-        return p < 0 ? undefined : { i, name:src.slice(0,p).trim(), rhs:src.slice(p+1) };
-      }).filter(Boolean);
-      const used = name => {
-        const re = new RegExp('(^|[^\\w$])' + esc(name) + '(?![\\w$])', 'g');
-        return [...defs.map(d=>d.rhs), ...expr.map(e=>''+e)].reduce((n,s)=>n+((s.match(re)||[]).length), 0);
-      };
-      const inline = new Map(defs.filter(d=>expr.some(e=>(''+e).trim() === d.name) && used(d.name) === 1).map(d=>[d.name,d]));
-      if (!inline.size) return;
-      expr = expr.map(e=>inline.get((''+e).trim())?.rhs ?? e);
-      prelude = prelude.filter((x,i)=>![...inline.values()].some(d=>d.i === i));
-    };
-    inlineResultAliases();
-
-    const hoistSharedResultFactors = () => {
-      var usedNames = new Set(prelude.map(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1]).filter(Boolean));
-      var nextName = () => { var i = 0, n; do n = '_np' + i++; while (usedNames.has(n)); usedNames.add(n); return n; };
-      var atom = /^[_A-Za-z]\w*(?:\[\d+\])?$/;
-      var splitProduct = s => {
-        s = ('' + s).trim();
-        while (s[0] === '(' && s[s.length - 1] === ')') {
-          var depth = 0, wraps = true;
-          for (var i = 0; i < s.length; i++) {
-            if (s[i] === '(') depth++;
-            else if (s[i] === ')') depth--;
-            if (depth === 0 && i < s.length - 1) { wraps = false; break; }
-          }
-          if (!wraps) break;
-          s = s.slice(1, -1).trim();
-        }
-        var parts = [], start = 0, depth = 0;
-        for (var i = 0; i < s.length; i++) {
-          var c = s[i];
-          if (c === '(' || c === '[') depth++;
-          else if (c === ')' || c === ']') depth--;
-          else if (depth === 0 && c === '*') { parts.push(s.slice(start, i)); start = i + 1; }
-          else if (depth === 0 && (c === '+' || c === '-' || c === '/')) return null;
-        }
-        parts.push(s.slice(start));
-        var out = [];
-        for (var p of parts) {
-          p = p.trim();
-          var nested = p[0] === '(' ? splitProduct(p) : null;
-          if (nested) out.push(...nested);
-          else if (atom.test(p)) out.push(p);
-          else return null;
-        }
-        return out.length > 1 ? out : null;
-      };
-      var joinProduct = parts => parts.length === 1 ? parts[0] : parts.join('*');
-      var parsed = expr.map(splitProduct);
-      while (true) {
-        var counts = new Map();
-        parsed.forEach(parts => {
-          if (!parts || parts.length < 3) return;
-          var seen = new Set();
-          for (var i = 0; i < parts.length - 1; i++) for (var j = i + 1; j < parts.length; j++) {
-            var key = parts[i] < parts[j] ? parts[i] + '*' + parts[j] : parts[j] + '*' + parts[i];
-            seen.add(key);
-          }
-          for (var key of seen) counts.set(key, (counts.get(key) || 0) + 1);
-        });
-        var best = [...counts].filter(([,n]) => n > 1).sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0]))[0];
-        if (!best) break;
-        var [prod] = best, deps = prod.split('*'), name = nextName();
-        prelude.push(name + '=' + prod);
-        parsed = parsed.map((parts, idx) => {
-          if (!parts) return parts;
-          var next = parts.slice(), ok = true;
-          for (var d of deps) {
-            var pos = next.indexOf(d);
-            if (pos < 0) { ok = false; break; }
-            next.splice(pos, 1);
-          }
-          if (!ok) return parts;
-          next.push(name);
-          expr[idx] = joinProduct(next);
-          return next;
-        });
-      }
-    };
-    if (options.reciprocalHoist) hoistSharedResultFactors();
-
-    const hoistLateResultProducts = () => {
-      var usedNames = new Set(prelude.map(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1]).filter(Boolean));
-      var nextName = () => { var i = 0, n; do n = '_np' + i++; while (usedNames.has(n)); usedNames.add(n); return n; };
-      var count = new Map(), chain = /[_A-Za-z]\w*(?:\[\d+\])?(?:\*[_A-Za-z]\w*(?:\[\d+\])?)+/g;
-      [...prelude, ...expr].forEach(s => {
-        for (var m of (('' + s).match(chain)||[])) {
-          var parts = m.split('*');
-          for (var i = 0; i < parts.length - 1; i++) {
-            var prod = parts[i] + '*' + parts[i + 1];
-            count.set(prod, (count.get(prod)||0)+1);
-          }
-        }
-      });
-      var products = [...count].filter(([,n])=>n>1).sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0]));
-      for (var [prod] of products) {
-        var name = nextName(), esc = prod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        var re = new RegExp('(?<![_A-Za-z0-9\\]])' + esc + '(?![_A-Za-z0-9\\[])', 'g');
-        var deps = prod.split('*');
-        var depIndex = Math.max(...deps.map(d => prelude.findIndex(e => /^([_A-Za-z]\w*)=/.exec(('' + e).trim())?.[1] === d)));
-        var firstUse = prelude.findIndex(e => re.test('' + e));
-        re.lastIndex = 0;
-        var insertAt = firstUse >= 0 ? Math.max(depIndex + 1, firstUse) : prelude.length;
-        prelude.splice(insertAt, 0, name + '=' + prod);
-        for (var i = insertAt + 1; i < prelude.length; i++) prelude[i] = ('' + prelude[i]).replace(re, name);
-        expr = expr.map(s => ('' + s).replace(re, name));
-      }
-    };
-    if (options.reciprocalHoist) hoistLateResultProducts();
-
-    const normalizeSigns = () => {
-      // Split a body into top-level signed terms. Bail on anything we can't safely re-render.
-      var splitTerms = s => {
-        s = ('' + s).trim();
-        if (!s || /[?:]/.test(s)) return null;
-        var terms = [], depth = 0, start = 0, sign = '+';
-        if (s[0] === '-') { sign = '-'; start = 1; }
-        for (var i = start; i < s.length; i++) {
-          var c = s[i];
-          if (c === '(' || c === '[') depth++;
-          else if (c === ')' || c === ']') depth--;
-          else if (depth === 0 && (c === '+' || c === '-') && i > start) {
-            var p = s[i - 1];
-            if (p === '*' || p === '/' || p === '+' || p === '-' || ((p === 'e' || p === 'E') && /\d/.test(s[i - 2] || ''))) continue;
-            terms.push({ sign, body: s.slice(start, i) });
-            sign = c; start = i + 1;
-          }
-        }
-        if (depth !== 0 || start >= s.length) return null;
-        terms.push({ sign, body: s.slice(start) });
-        return terms;
-      };
-      // Render with a positive term first when possible so no add is spent on a leading negation.
-      var render = terms => {
-        var i = terms.findIndex(t => t.sign === '+');
-        if (terms[0].sign === '-' && i > 0) terms = [terms[i], ...terms.slice(0, i), ...terms.slice(i + 1)];
-        return terms.map((t, j) => {
-          // JavaScript requires parentheses around a power beneath unary minus.
-          var body = t.sign === '-' && t.body.includes('**') ? '(' + t.body + ')' : t.body;
-          return (j === 0 ? (t.sign === '-' ? '-' : '') : t.sign) + body;
-        }).join('');
-      };
-      var entries = [];
-      prelude.forEach((p, idx) => {
-        var m = /^([_A-Za-z]\w*)=([\s\S]+)$/.exec(('' + p).trim()), terms = m && splitTerms(m[2]);
-        if (terms) entries.push({ kind: 'p', idx, name: m[1], terms });
-      });
-      expr.forEach((e, idx) => {
-        var terms = e == 0 ? null : splitTerms('' + e);
-        if (terms) entries.push({ kind: 'e', idx, terms });
-      });
-      // How often name appears as a whole top-level factor of this term; null if it occurs any other way.
-      var factorParity = (term, name, mentions) => {
-        var b = term.body, parts = [], depth = 0, start = 0, c, i;
-        for (i = 0; i < b.length; i++) {
-          c = b[i];
-          if (c === '(' || c === '[') depth++;
-          else if (c === ')' || c === ']') depth--;
-          else if (depth === 0 && (c === '*' || c === '/')) {
-            if (c === '/' || b[i + 1] === '*') return null;
-            parts.push(b.slice(start, i)); start = i + 1;
-          }
-        }
-        parts.push(b.slice(start));
-        var n = parts.filter(x => x === name).length;
-        return n === mentions ? n % 2 : null;
-      };
-      var mentionCache = new Map();
-      var mention = name => mentionCache.get(name) || mentionCache.set(name, new RegExp('(?<![\\w$])' + name + '(?![\\w$])', 'g')).get(name);
-      // A flip negates a temp's definition and toggles the sign of every term using it an odd number of times.
-      var flipOf = name => {
-        var def, uses = [], owners = [];
-        for (var e of entries) {
-          if (e.kind === 'p' && e.name === name) { def = e; continue; }
-          var owned = false;
-          for (var t of e.terms) {
-            if (t.body.indexOf(name) < 0) continue;
-            var m = (t.body.match(mention(name)) || []).length;
-            if (!m) continue;
-            var parity = factorParity(t, name, m);
-            if (parity === null) return null;
-            if (parity) { uses.push(t); owned = true; }
-          }
-          if (owned) owners.push(e);
-        }
-        return def && { terms: [...def.terms, ...uses], owners: [def, ...owners] };
-      };
-      var cost = owners => owners.reduce((n, e) => n + (render(e.terms).match(/[+-]/g) || []).length, 0);
-      var apply = flip => flip.terms.forEach(t => t.sign = t.sign === '-' ? '+' : '-');
-      var names = entries.filter(e => e.kind === 'p' && !/^[a-h]\d+$/.test(e.name)).map(e => e.name);
-      for (var changed = true; changed;) {
-        changed = false;
-        // A flip only pays off when it clears a leading negation, so only names tied to an
-        // all-negative expression (as its definition or inside one of its terms) can win.
-        var hot = new Set();
-        for (var e of entries) if (e.terms.every(t => t.sign === '-')) {
-          if (e.kind === 'p') hot.add(e.name);
-          for (var t of e.terms) for (var w of t.body.match(/[_A-Za-z]\w*/g) || []) hot.add(w);
-        }
-        for (var name of names) {
-          if (!hot.has(name)) continue;
-          var flip = flipOf(name);
-          if (!flip) continue;
-          var before = cost(flip.owners);
-          apply(flip);
-          if (cost(flip.owners) < before) changed = true; else apply(flip);
-        }
-      }
-      entries.forEach(e => e.kind === 'p' ? prelude[e.idx] = e.name + '=' + render(e.terms) : expr[e.idx] = render(e.terms));
-    };
-    normalizeSigns();
-
-    const eliminateDeadPrelude = () => {
-      var changed = true;
-      const nameOf = x => /^([_A-Za-z]\w*)=/.exec(('' + x).trim())?.[1];
-      const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      while (changed) {
-        changed = false;
-        var text = expr.join(' ') + ' ' + prelude.map(x => ('' + x).slice((x+'').indexOf('=') + 1)).join(' ');
-        prelude = prelude.filter(x => {
-          var name = nameOf(x);
-          if (!name) return true;
-          if (/^[a-h]\d+$/.test(name) && new RegExp('^' + name[0] + '\\[' + name.slice(1) + '\\]$').test(('' + x).slice(('' + x).indexOf('=') + 1))) return true;
-          var used = new RegExp('(^|[^\\w$])' + esc(name) + '(?![\\w$])').test(text);
-          if (!used) changed = true;
-          return used;
-        });
-      }
-    };
-    eliminateDeadPrelude();
+    // Optimize, order and print the coefficients.
+    var {prelude, expr: emitted} = emitCoefficients(expr, options, inputs);
+    expr = emitted;
 
     tp = tp.map(x => typeof x == "number" ? x:options.types.indexOf(type(x)));
     const args = ['a','b','c','d','e','f','g','h'].slice(0, func.length).filter((x,i)=>(options.types[tp[i]].layout.length - (options.types[tp[i]].fixed??[]).filter(x=>x).length )>=0).join(',');
-    // create the actual function — strip brackets only for prefetched names, keep brackets for single-use
-    /** @type string */
-    const stripPrefetched = (s) => !prefetched ? s : (s+'').replace(/([a-h])\[(\d+)\]/g, (m,v,i) => prefetched.has(v+i) ? v+i : m);
+    // Create the function and apply the requested output storage precision.
+    /** @type {(s: string) => string} */
     const storeValue = (s) => options.floatMode === 'f32-store' ? 'Math.fround('+s+')' : s;
     const opCountComment = (src) => `  // ${src.match(/(?<!\*)\*(?!\*)/g)?.length||0} muls / ${src.match(/[/]/g)?.length||0} divs / ${src.match(/[+-]/g)?.length||0} adds\n`;
-    prelude = (prelude.length==0?'':'  const '+prelude.join(',')+';\n');
+    prelude = /**@type any*/(prelude.length==0?'':'  const '+prelude.join(',')+';\n');
     if (outputType.name == 'undefined') {
       f = new Function(`return function ${name}_${tp.slice(0,count).map(x=>options.types[x].name).join('_')} (){ console.warn('Unsupported operation!'); }`)();
     } else if (outputType.name == 'scalar') {
-      var src = prelude + (expr.map((x,i)=>x==0?undefined:'  return '+storeValue(stripPrefetched(x))+';\n').join('')||"  return 0;\n") + '';
+      var src = prelude + (expr.map((x,i)=>x==0?undefined:'  return '+storeValue(x)+';\n').join('')||"  return 0;\n") + '';
       src = comment + opCountComment(src) + src;
       /** @type {Function} */
       var f = new Function('classes',`return function ${name}_${tp.slice(0,count).map(x=>options.types[x].name).join('_')} (${args}) {\n${src}} `)(options.classes);
     } else {
       const wz = options.writeZeroOutputs;
-      var src = prelude + expr.map((x,i)=>x==0?(wz?`  res[${i}]=0.0;\n`:''):'  res['+i+']='+storeValue(stripPrefetched(x))+';\n').join('')+"  return res;"
+      var src = prelude + expr.map((x,i)=>x==0?(wz?`  res[${i}]=0.0;\n`:''):'  res['+i+']='+storeValue(x)+';\n').join('')+"  return res;"
       src = comment + opCountComment(src) + src;
       /** @type {Function} */  
       var f = new Function('classes',`return function ${name}_${tp.slice(0,count).map(x=>options.types[x].name).join('_')} (${args+(args!=''?',':'')+'res=new classes.'+outputType.name+'()'/*+', ofs=0'*/}) {\n${src}\n} `)(options.classes);
@@ -1226,7 +944,8 @@ export default function Algebra(...args) {
   Element.coeff = function (blade, coeff) {
     var perm = contract(blade.slice(1));
     blade = options.basis[perm[1]];
-    var type = options.types.filter(x=>x.layout.indexOf(blade)!=-1).sort((a,b)=>a.layout.length-b.layout.length)[0];
+    // Types with fixed coefficients only qualify if those match. (e.g. 1e123 is an origin, 2e123 is not)
+    var type = options.types.filter(x=>{ const i = x.layout.indexOf(blade); return i!=-1 && (x.fixed??[]).every((f,j)=>j==i ? !f || f==perm[0]*coeff : !f); }).sort((a,b)=>a.layout.length-b.layout.length)[0];
     if (type) {
       var name = type.name;
       var idx  = type.layout.indexOf(blade);
@@ -1248,8 +967,8 @@ export default function Algebra(...args) {
     return new classes[type](...vals.map(x=>Number(x)==x?Number(x):x));
   }
 
-  // For each type, we create the appropriate constructor.
-  options.types.forEach((x,i)=>Element[x.name] = (...v)=>Element.nVector(i,...v));
+  // For each type, we create the appropriate constructor. It also stands for its type. (e.g. in Element.compile)
+  options.types.forEach((x,i)=>{ Element[x.name] = (...v)=>Element.nVector(i,...v); Element[x.name].tp = i; });
 
   ///////////////////////////////////////////////////////////////////////////////////////////
   // Graph handling.
@@ -1286,7 +1005,8 @@ export default function Algebra(...args) {
       var drawitems = options.interprete(items, options, Goptions);
       // GA level grid for 3D.
       if (options.n >= 4 && Goptions.grid) {
-        const [e0,e1,e2,e3] = [options.Element.vector(1,0,0,0), options.Element.vector(0,1,0,0), options.Element.vector(0,0,1,0), options.Element.vector(0,0,0,1)];
+        // (set by name, the vector layout is not always e0,e1,e2,e3)
+        const [e0,e1,e2,e3] = ['e0','e1','e2','e3'].map(b=>{ const v = options.Element.vector(); v[b] = 1; return v; });
         const c = Goptions.camera ?? Goptions.autoCamera ?? Element.even(1,0,0,0,0,0,0,0);
         const vis = [e1,e2,e3].map( x=>c.sw(x).ip(e3.gp(4)));
         const L = 20, grid = Array.from({length:3},(_,d)=>{
@@ -1353,7 +1073,11 @@ export default function Algebra(...args) {
       return [p,e.map((q)=>opts.indices?q:[p[q[0]],p[q[1]]]), f];
   })(options);
 
-  Element.freeze = x => x.map( v => typeof v === 'number' ? v : '('+coefficient.format(v)+')' );
+  // Extensors : linear maps between multivector types, stored as a kernel. (see extensor.js)
+  Element.extensor = createExtensor(options);
+
+  // Freeze a symbolic multivector : its coefficients are kept together as groups from here on.
+  Element.freeze = x=>copyFacts(x, x.map(v=>typeof v === 'number' ? v : coefficient.group(v)));
 
   if (args[args.length-1] instanceof Function) return Element.inline(args[args.length-1]).apply(Element);
   

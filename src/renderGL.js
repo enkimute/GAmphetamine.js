@@ -194,7 +194,7 @@ const fragmentFont = `#version 300 es
     gl.frontFace(gl.CCW);
     // Create a canvas and render a font to it.
     var fw=33, font = Object.assign(document.createElement('canvas'),{width:(21+94)*fw,height:48}),
-    ctx = Object.assign(/** @type {object} */(font.getContext('2d',{alpha: false})),{fillStyle:'white', font:'48px Lucida console, monospace'});
+    ctx = Object.assign(/** @type {any} */(font.getContext('2d',{alpha: false})),{fillStyle:'white', font:'48px Lucida console, monospace'});
     for (var i=33; i<127; i++) ctx.fillText(String.fromCharCode(i),(i-33)*fw,40);
     [...specialChars].forEach((x,i)=>ctx.fillText(x,(i-33+127)*fw,40));
     // Now create and upload the font texture.
@@ -206,7 +206,7 @@ const fragmentFont = `#version 300 es
     var program      = compile(gl, vertex, fragment);
     var programFont  = compile(gl, vertexFont, fragmentFont);
     var programPoint = compile(gl, vertex, fragmentPoint);
-    Object.assign(/** @type {object} */(canvas), {gl, program, programFont, programPoint, fontTexture:ftx});
+    Object.assign(/** @type {any} */(canvas), {gl, program, programFont, programPoint, fontTexture:ftx});
     return canvas;
   }
 
@@ -241,7 +241,7 @@ export function renderGL(items = [], options, Goptions = {}, ctx) {
     pass.cam   = cam;
   // Make sure we have a context
     if (ctx === undefined) {
-      var ret = Object.assign(/** @type {object} */ (createContext(options, Goptions)),{ latedraw : true, selected : -1 });
+      var ret = Object.assign(/** @type {any} */ (createContext(options, Goptions)),{ latedraw : true, selected : -1 });
       ret.onmouseup = e=>{ ret.selected = -1; }
       ret.onmousedown = e=>{
         const rect = ret.getBoundingClientRect();
@@ -261,7 +261,7 @@ export function renderGL(items = [], options, Goptions = {}, ctx) {
         });
       }
       ret.onmousemove = e=>{ 
-        if (/** @type object */(ret).selected === -1) {
+        if (/** @type any */(ret).selected === -1) {
           if (e.buttons === 0) return;
           if (e.buttons === 1) {
             Goptions.h = (Goptions.h??0) + e.movementX/200;
@@ -276,11 +276,11 @@ export function renderGL(items = [], options, Goptions = {}, ctx) {
         const rect = ret.getBoundingClientRect();
         const x=((e.clientX-rect.left)/(rect.width/4||128)-2)*(rect.width>rect.height?rect.width/rect.height:1),
               y=-((e.clientY-rect.top)/(rect.height/4||128)-2)*(rect.height>rect.width?rect.height/rect.width:1);
-        if (/**@type Object */(ret).movePoint) /** @type object */(ret).movePoint(/** @type object */(ret).selected, x, y );
+        if (/**@type Object */(ret).movePoint) /** @type any */(ret).movePoint(/** @type any */(ret).selected, x, y );
       }
       ret.ontouchstart = e=>{ 
         let sx = e.touches[0].screenX, sy = e.touches[0].screenY;
-      /** @type object */(ret).selected = Number(e.target.id==''?-1:e.target.id);  e.preventDefault(); 
+      /** @type any */(ret).selected = Number(e.target.id==''?-1:e.target.id);  e.preventDefault(); 
         e.target.ontouchmove = e=>{ 
           ret.onmousemove(ret.selected < 0?{buttons:1, movementX : e.touches[0].screenX - sx, movementY: e.touches[0].screenY - sy}:e.touches[0]); 
           sx = e.touches[0].screenX; sy = e.touches[0].screenY;

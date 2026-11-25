@@ -1,34 +1,25 @@
 const path = require('path');
+const TerserPlugin = require('terser-webpack-plugin');
 
-module.exports = ['umd','module'].map(target=>({
-  mode:'development'||'production',
-  devtool : undefined, // 'eval-cheap-module-source-map',
+module.exports = ['umd', 'module'].map(target => ({
+  mode: 'production',
+  devtool: 'source-map',
   entry: './src/GAmphetamine.js',
   output: {
     path: path.resolve(__dirname, 'dist'),
-    filename: `GAmphetamine${{umd:'.umd',module:''}[target]}.js`,
-    library: {umd:'GAmphetamine'}[target],
+    filename: target === 'umd' ? 'GAmphetamine.umd.js' : 'GAmphetamine.js',
     libraryTarget: target,
-    globalObject: {umd:'this'}[target],
-    umdNamedDefine: {umd:true}[target],
+    ...(target === 'umd' && {
+      library: 'GAmphetamine',
+      globalObject: 'this',
+      umdNamedDefine: true,
+    }),
   },
-  module: {
-/*    rules: [
-      {
-        test: /\.js$/,
-        exclude: /(node_modules|bower_components)/,
-        use: {
-          loader: 'babel-loader',
-          options: {
-            presets: ['@babel/preset-env',{
-                      "exclude": ["@babel/plugin-proposal-object-rest-spread","@babel/transform-exponentiation-operator","transform-exponentiation-operator"],
-
-            }],
-            "exclude": ["@babel/plugin-proposal-object-rest-spread","@babel/transform-exponentiation-operator","transform-exponentiation-operator"],
-          }
-        }
-      }
-    ]*/
+  // Operator dispatch reads parameter names. Generated code uses function and class names.
+  optimization: {
+    minimizer: [new TerserPlugin({
+      terserOptions: { mangle: false, keep_fnames: true, keep_classnames: true },
+    })],
   },
-  experiments: target === 'module' ? { outputModule: true } : undefined  
+  experiments: target === 'module' ? { outputModule: true } : undefined,
 }));

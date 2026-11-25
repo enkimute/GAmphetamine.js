@@ -13,7 +13,7 @@
 export default function symbolicOperators(coefficient, options, contract, symElement = Array) {
 
   // Create a flat symbolic multivector of a given type
-  /** @type {function(string|any, string|any): array} */
+  /** @type {(type: string|any, name: string|any) => Array} */
   var create = (type, name)=>{
     var res    = options.symClasses?.multivector?new options.symClasses.multivector().fill(0):new symElement(2**options.n).fill(0);
     res.tp     = options.types.length;
@@ -27,11 +27,11 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
   
   // Identify the type of a multivector. (the smallest matching type that can contain all coefficients)
-  /** @type {function(array):object} */
+  /** @type {(x: Array) => Object} */
   var type = x=>options.types.filter(y=>x.find((z,i)=>z!==0 && (y.layout.indexOf(options.basis[i]) === -1))===undefined && ( y.fixed==undefined || y.fixed.filter((z,i)=>z==0||z==coefficient.format(x[options.basis.indexOf(y.layout[i])])).length==y.fixed.length )).sort((a,b)=>(a.layout.length-(a?.fixed?.filter(x=>x)?.length??0))-(b.layout.length-(b?.fixed?.filter(x=>x)?.length??0)))[0];
  
   // Geometric Product.
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var gp = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) {
       if (a[i] == 0) continue;
@@ -47,7 +47,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Symmetric Inner Product.
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var ip = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) {
       if (a[i] == 0) continue;
@@ -64,7 +64,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Left Contraction
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var lip = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) {
       if (a[i] == 0) continue;
@@ -81,7 +81,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Right Contraction
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var rip = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) {
       if (a[i] == 0) continue;
@@ -98,7 +98,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Outer Product.
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var op = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) {
       if (a[i] == 0) continue;
@@ -115,7 +115,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
   
   // dual
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var dual = (a, res = new symElement(2**options.n).fill(0))=>{
     //@ts-ignore
     if (!(a instanceof symElement)) a = new options.symClasses[a.__proto__.constructor.name](...a.map(x=>1*x==x?1*x:x));
@@ -127,7 +127,7 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
   
   // undual
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var undual = (a, res = new symElement(2**options.n).fill(0))=>{
     //@ts-ignore
     if (!(a instanceof symElement)) a = new options.symClasses[a.__proto__.constructor.name](...a.map(x=>1*x==x?1*x:x));
@@ -139,51 +139,60 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Reversion 0 0 1 1  
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var reverse = (a, res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = options.grades[i] & 2 ? coefficient.neg(a[i]) : a[i];
     return res;
   }
 
   // Involution 0 1 0 1 
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var involute = (a, res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = options.grades[i] & 1 ? coefficient.neg(a[i]) : a[i];
     return res;
   }
 
   // custom Involute, reverse all grades listed in grades
-  /** @type {function(array, number, array=): array} */
+  /** @type {(a: Array, grade: number, res?: Array) => Array} */
   var gradeInvolute = (a, grade, res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = grade == options.grades[i] ? coefficient.neg(a[i]) : a[i];
     return res;
   }
 
   // Conjugation 0 1 1 0
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var conjugate = (a, res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = options.grades[i] % 4 % 3 ? coefficient.neg(a[i]) : a[i];
     return res;
   }
   
   // Addition
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var add = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = coefficient.add(a[i]??0, b[i]??0);
     return res;
   }
   
   // Subtraction
-  /** @type {function(array, array, array=): array} */
+  /** @type {(a: Array, b: Array, res?: Array) => Array} */
   var sub = (a,b,res = new symElement(2**options.n).fill(0))=>{
     for (var i=0, li=a.length; i<li; ++i) res[i] = coefficient.add(a[i]??0, coefficient.neg(b[i]??0));
     return res;
   }
 
   // invert (scalar + study only)
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var inv = (a, res = new symElement(2**options.n).fill(0))=>{
     const n = res.length-1;
+    // Generalized study number a + B (B grade 4, B*B scalar, see studySquare) : (a+B)^-1 = (a-B)/(a*a-B*B)
+    const beta = studySquare(a = groupStudy(a));
+    if (beta !== undefined) {
+      const den = beta == 0 ? coefficient.inv(coefficient.mul(a[0],a[0])) : coefficient.inv(coefficient.add(coefficient.mul(a[0],a[0]),coefficient.mul(-1,beta)));
+      res[0] = beta == 0 ? coefficient.inv(a[0]) : coefficient.mul(a[0],den);
+      a.forEach((x,i)=>{ if (i && x != 0) res[i] = coefficient.neg(coefficient.mul(x,den)); });
+      return res;
+    }
+    if (options.n >= 5 && a.some((x,i)=>x != 0 && i && i != n)) return undefined;
     if (options.n < 4 || a[n] == 0) {
       res[0] = coefficient.inv(a[0]);
     } else {
@@ -192,26 +201,53 @@ export default function symbolicOperators(coefficient, options, contract, symEle
       if (options.Cayley[n][n][0] == 0) {
         res[0] = coefficient.inv(a[0]);
         res[n] = coefficient.neg( coefficient.mul(a[n],coefficient.mul(res[0],res[0])) );
-      //@ts-ignore  
-      } else return undefined; 
+      } else { // (a + bI)^-1 = (a - bI)/(a*a - b*b*I*I)
+        const den = coefficient.inv(coefficient.add(coefficient.mul(a[0],a[0]),coefficient.mul(-options.Cayley[n][n][0],coefficient.mul(a[n],a[n]))));
+        res[0] = coefficient.mul(a[0],den);
+        res[n] = coefficient.neg(coefficient.mul(a[n],den));
+      }
     }  
     return res;
   }
   
   // abs (scalar)
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array) => Array} */
   var abs = (a, res = new symElement(2**options.n).fill(0))=>{
     const scalar = coefficient.format(a[0]);
     res[0] = scalar === '0' || scalar === '1' ? a[0] : 'Math.abs('+scalar+')';
     return res;
   }
   
+  // For a = scalar + grade 4 part B (and n >= 5, below that grade 4 is the pseudoscalar or absent),
+  // return B*B if it is a scalar (always the case below 6D), otherwise undefined.
+  var studySquare = a=>{
+    if (options.n < 5 || a.every((x,i)=>x == 0 || i == 0) || a.some((x,i)=>x != 0 && i && options.grades[i] != 4)) return undefined;
+    const B = a.map((x,i)=>i ? x : 0), BB = gp(B,B);
+    return BB.every((x,i)=>i == 0 || x == 0) ? BB[0] : undefined;
+  }
+
+  // Keep compound coefficients of a generalized study number as single groups, so a*a - B*B stays
+  // compact instead of expanding into a high order polynomial. (only for n >= 5, see studySquare)
+  var groupStudy = a=>options.n < 5 || !coefficient.group ? a : a.map(x=>Array.isArray(x) && x[0]?.length > 1 ? coefficient.group(x) : x);
+
   // sqrt (scalar/study fast path, otherwise (1+x).Normalized)
-  /** @type {function(array, array=): array} */
+  /** @type {(a: Array, res?: Array, normalizeFallback?: boolean) => Array} */
   var sqrt = (a, res = new symElement(2**options.n).fill(0), normalizeFallback = true)=>{
     const n = res.length-1;
     const study = a.find((x,i)=>x!==0 && i!==0 && i!==n) === undefined;
     if (!study) {
+      // Generalized study number a + B (B grade 4, B*B = b scalar, below 6D) has a closed form root
+      // sqrt(a + B) = c + B/2c, with c = sqrt((a + sqrt(a*a - b))/2), (c = sqrt(a) if b = 0).
+      const ga = groupStudy(a), beta = studySquare(ga);
+      if (beta !== undefined) {
+        a = ga;
+        const csqrt = x=>coefficient.sqrt ? coefficient.sqrt(x) : '('+coefficient.format(x)+')**.5';
+        res[0] = beta == 0 ? csqrt(a[0])
+               : csqrt(coefficient.mul(0.5,coefficient.add(a[0],csqrt(coefficient.add(coefficient.mul(a[0],a[0]),coefficient.mul(-1,beta))))));
+        const half = coefficient.inv(coefficient.mul(2,res[0]));
+        a.forEach((x,i)=>{ if (i && x != 0) res[i] = coefficient.mul(x,half); });
+        return res;
+      }
       if (!normalizeFallback) return undefined;
       var onePlus = new symElement(2**options.n).fill(0);
       for (var i=0; i<a.length; ++i) onePlus[i] = a[i];
@@ -220,9 +256,11 @@ export default function symbolicOperators(coefficient, options, contract, symEle
       // (1+M)(1+~M) collapses to 2+2a0+2a7*e0123) before its root is frozen into an atom.
       var sq = gp(onePlus,reverse(onePlus));
       if (options._constraintRules?.length && coefficient.reduceByRules) sq = coefficient.reduceByRules(sq, options._constraintRules);
+      /**@type any*/
       var root = sqrt(sq, new symElement(2**options.n).fill(0), false);
       var iroot = root && inv(root);
-      return iroot && gp(iroot,onePlus,res);
+      const scale = iroot ? iroot.map(coefficient.group) : iroot;
+      return scale && gp(scale,onePlus,res);
     }
     if (a[n] == 0) {
       res[0] = coefficient.sqrt ? coefficient.sqrt(a[0]) : '('+coefficient.format(a[0])+')**.5';
@@ -242,10 +280,10 @@ export default function symbolicOperators(coefficient, options, contract, symEle
   }
 
   // Grade selection
-  /** @type {function(array, number): array} */
+  /** @type {(a: Array, g: number) => Array} */
   var grade   = (a,g)=>a.map((x,i)=>options.grades[i]==g?x:0);
 
-  /** @type {function(array): number} */
+  /** @type {(a: Array) => number} */
   var gradeOf = a=>a.reduce((s,x,i)=>x?options.grades[i]:s,0); 
 
 

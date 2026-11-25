@@ -10,7 +10,7 @@ export function renderSVG(items = [], options, Goptions = {}, ctx) {
     var svg=/**@type HTMLElement */(/**@type unknown */(new DOMParser().parseFromString(`
       <SVG viewBox="-2 -2 4 4" style="width:100%; height:100%; user-select:none;"><G stroke-width="${(Goptions.lineWidth||1)*0.005}">${
         // Add a grid.
-        (Goptions.grid && options.n<=3?/**@type object*/(()=>{
+        (Goptions.grid && options.n<=3?/**@type any*/(()=>{
           // Figure out the scales and counts. (unfortunately we do not know the actual aspect here ..)
           const s = Goptions.scale??1, len=8;
           const dist  = Math.min(10**Math.ceil(Math.log10(len/(s*60))), 2*10**Math.ceil(Math.log10(len/(s*60)/2)));
@@ -69,7 +69,7 @@ export function renderSVG(items = [], options, Goptions = {}, ctx) {
         // Render labels
           if (type === "string") {
             if (item[0] === '<') { ret+=item; return; }
-            ret += `<text style="pointer-events:none" x="${0.025*(Goptions.fontSize??1)}" y="${-0.025*Goptions.fontSize??1}" transform="translate(${lastx}, ${-lasty}) rotate(${lastr / Math.PI * 180})" font-family="Arial" font-size="${(Goptions.fontSize||1)*0.1}" fill="${svgColor()}">${item}</text>`;
+            ret += `<text style="pointer-events:none" x="${0.025*(Goptions.fontSize??1)}" y="${-0.025*(Goptions.fontSize??1)}" transform="translate(${lastx}, ${-lasty}) rotate(${lastr / Math.PI * 180})" font-family="Arial" font-size="${(Goptions.fontSize||1)*0.1}" fill="${svgColor()}">${item}</text>`;
             lasty -= Math.cos(lastr) * 0.12 * (Goptions.fontSize??1); lastx -= Math.sin(lastr) * 0.12 * (Goptions.fontSize??1);
             return;
           }
@@ -82,10 +82,10 @@ export function renderSVG(items = [], options, Goptions = {}, ctx) {
     if (ctx) ctx.replaceChildren.apply(ctx,svg.children);
     else { ctx = svg; ctx.selected = -1 }
     // Install point handler that forwards list index of the point.
-    ctx.querySelectorAll('circle').forEach(c=>c.onmousedown = e=>{ /** @type object */(ctx).selected = Number(c.id)});
+    ctx.querySelectorAll('circle').forEach(c=>c.onmousedown = e=>{ /** @type any */(ctx).selected = Number(c.id)});
     // Now install the point-drag mouse handler
     ctx.onmousemove = e=>{ 
-      if (/** @type object */(ctx).selected === -1) {
+      if (/** @type any */(ctx).selected === -1) {
         if (e.buttons === 0) return;
         if (e.buttons === 1) {
           Goptions.h = (Goptions.h??0) - e.movementX/200;
@@ -100,15 +100,15 @@ export function renderSVG(items = [], options, Goptions = {}, ctx) {
       const rect = ctx.getBoundingClientRect();
       const x=((e.clientX-rect.left)/(rect.width/4||128)-2)*(rect.width>rect.height?rect.width/rect.height:1),
             y=-((e.clientY-rect.top)/(rect.height/4||128)-2)*(rect.height>rect.width?rect.height/rect.width:1);
-      if (/**@type Object */(ctx).movePoint) /** @type object */(ctx).movePoint(/** @type object */(ctx).selected, x, y );
+      if (/**@type Object */(ctx).movePoint) /** @type any */(ctx).movePoint(/** @type any */(ctx).selected, x, y );
     }
-    ctx.onmouseup = e=>{ /** @type object */(ctx).selected = -1; };
+    ctx.onmouseup = e=>{ /** @type any */(ctx).selected = -1; };
     // prevent mouse menu for n>4
     if (options.n>4) ctx.oncontextmenu = e => e.preventDefault();
     // Also install touch handler.
     ctx.ontouchstart = e=>{ 
         let sx = e.touches[0].screenX, sy = e.touches[0].screenY;
-      /** @type object */(ctx).selected = Number(e.target.id==''?-1:e.target.id);  e.preventDefault(); 
+      /** @type any */(ctx).selected = Number(e.target.id==''?-1:e.target.id);  e.preventDefault(); 
       //if (ctx.selected >= 0) {
         e.target.ontouchmove = e=>{ 
           ctx.onmousemove(ctx.selected < 0?{buttons:1, movementX : e.touches[0].screenX - sx, movementY: e.touches[0].screenY - sy}:e.touches[0]); 

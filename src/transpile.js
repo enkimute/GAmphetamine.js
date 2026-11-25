@@ -12,6 +12,16 @@
 ///////////////////////////////////////////////////////////////////////////////////////////
 export default function linkTranspiler(Element, symElement, options) {
 
+    // Types are unbound arguments. They stand for the identity extensor on that type, so an
+    // expression in one unbound argument is an extensor. (e.g. R >>> Element.point)
+    const identities = [];
+    const unbound    = x => x instanceof Function && x.tp !== undefined;
+    const identity   = x => unbound(x) ? identities[x.tp] ||= Element.extensor(y=>y, [x]) : x;
+    const nonlinear  = () => { throw new Error('An expression must be linear in exactly one unbound argument.'); };
+
+    // Functions are resolved by calling them, extensors are not.
+    const lazy = x => x instanceof Function && !x.kernel && (!unbound(x) || nonlinear());
+
     // TypeOf helper
     const Type = x => x instanceof Element?'element':x instanceof symElement?'element':x instanceof Array?'array':typeof x;
     
@@ -30,8 +40,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.add = function(a,b) {
         // First resolve functions. 
-        while (a instanceof Function) a = a();
-        while (b instanceof Function) b = b();
+        while (lazy(a)) a = a();
+        while (lazy(b)) b = b();
         // fetch the types.
         var ta = Type(a), tb = Type(b);
         if (ta === 'element' && tb === 'element') return a.add(b);
@@ -61,8 +71,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.sub = function(a,b) {
         // First resolve any functions passed in.
-        while (a instanceof Function) a = a();
-        while (b instanceof Function) b = b();
+        while (lazy(a)) a = a();
+        while (lazy(b)) b = b();
         // 0 is neutral element.    
         if (b === 0) return a;
         // fetch the types.
@@ -91,16 +101,16 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.gp = function(a,b) {
         // resolve functions
-        while (a instanceof Function) a = a();
-        while (b instanceof Function) b = b();
+        while (lazy(a)) a = a();
+        while (lazy(b)) b = b();
         // Grab the types
         var ta = Type(a), tb = Type(b);
         if (ta === 'element' && tb ==='element') return a.gp(b);
         // broadcasting here means matrix math. (vec-vec, mat-vec, mat-mat)
         if(ta === 'array' && tb === 'array') {
-            if (!(b[0] instanceof Array) || /**@type object */ (b[0]).gp) {
+            if (!(b[0] instanceof Array) || /**@type any */ (b[0]).gp) {
                 // vector-vector dot product.  
-                if((!(a[0] instanceof Array) || /**@type object*/(a[0]).gp) && a.length == b.length ) return a.reduce((s, ea, i)=>{ s = Element.add(s,Element.gp(ea,b[i])); return s; },0);
+                if((!(a[0] instanceof Array) || /**@type any*/(a[0]).gp) && a.length == b.length ) return a.reduce((s, ea, i)=>{ s = Element.add(s,Element.gp(ea,b[i])); return s; },0);
                 // matrix-vector product.   
                 var r = a.map((_,i)=>Element.gp(a[i],b));
                 for (var i=0; i<2; ++i) if (r.length == 1) r = r[0]; 
@@ -138,8 +148,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.div = function(a,b) {
       // Resolve functions
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.gp(b.inverse());
@@ -163,8 +173,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.op = function(a,b) {
       // Resolve passed in functions.
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.op(b);
@@ -184,8 +194,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.ip = function(a,b) {
       // Resolve passed in functions.
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.ip(b);
@@ -205,8 +215,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.lip = function(a,b) {
       // Resolve passed in functions.
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.lip(b);
@@ -226,8 +236,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.rip = function(a,b) {
       // Resolve passed in functions.
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.rip(b);
@@ -247,8 +257,8 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.rp = function(a,b) {
       // Resolve passed in functions.
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Grab the types.
       var ta = Type(a), tb = Type(b);
       if (ta === 'element' && tb ==='element') return a.rp(b);
@@ -268,10 +278,12 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.pow = function(a,b) {
       // Resolve functions
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      while (lazy(b)) b = b();
       // Early out if both numbers.
       if (typeof a == 'number' && typeof b == 'number') return a**b;
+      // Powers of extensors.
+      if (a?.kernel) return a.pow(b);
       // Pick out b=[0, -1, 0.5, 2] 
       if (b===0) return 1;
       if (b===-1) return a.inverse();
@@ -298,8 +310,13 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.sw = function(a,b) {
       // First resolve functions
-      while (a instanceof Function) a = a();
-      while (b instanceof Function) b = b();
+      while (lazy(a)) a = a();
+      if (a?.kernel && unbound(b)) return a.compose(identity(b));
+      b = identity(b);
+      while (lazy(b)) b = b();
+      // Extensors transform their argument, the output of an extensor is transformed.
+      if (a?.kernel) return a.sw(b);
+      if (b?.kernel) return b.map(x=>Element.sw(a,x));
       // Grab types.
       var ta = Type(a), tb = Type(b);
       // Array broadcast.
@@ -318,7 +335,7 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.dual = function(a) {
       // First resolve functions
-      while (a instanceof Function) a = a();
+      while (lazy(a)) a = a();
       var ta = Type(a);
       // Process mv's first.
       if (a.dual) return a.dual();
@@ -332,7 +349,7 @@ export default function linkTranspiler(Element, symElement, options) {
      */
     Element.conjugate = function(a) {
       // First resolve functions
-      while (a instanceof Function) a = a();
+      while (lazy(a)) a = a();
       var ta = Type(a);
       if (ta == 'number') return ~a
       return a.conjugate();
@@ -347,10 +364,31 @@ export default function linkTranspiler(Element, symElement, options) {
       return a.reverse();
     }
 
+    // Extensors. An operator on an extensor acts on its output and gives a new extensor. Two extensors
+    // can be added, subtracted and composed. (powers and sandwiches are handled by the operators above)
+    const linear = ['add','sub','gp','div','op','ip','lip','rip','rp','dual','conjugate','reverse'];
+    linear.forEach(name=>{
+      const f = Element[name];
+      Element[name] = function(a,b) {
+        if (unbound(a) && unbound(b)) nonlinear();
+        a = identity(a); b = identity(b);
+        while (lazy(a)) a = a();
+        while (lazy(b)) b = b();
+        const A = a?.kernel, B = b?.kernel;
+        if (!A && !B) return f(a,b);
+        if (a instanceof Array) return a.map(a=>Element[name](a,b));
+        if (b instanceof Array) return b.map(b=>Element[name](a,b));
+        if (A && B && name === 'gp') return a.compose(b);
+        if (A && B ? name !== 'add' && name !== 'sub' : B && name === 'div') throw new Error('The operator '+name+' is not linear in this extensor.');
+        return A ? a.map((x,y)=>f(x, B ? b(y) : b)) : b.map(x=>f(a,x));
+      }
+    });
+
     /** 
      * Length operator - maps to norm.
      */
     Element.Length = function(a) {
+      if (unbound(a) || a?.kernel) nonlinear();
       var ta = typeof a;
       if (ta == 'number') return a;
       if (a.norm) return a.norm();
@@ -358,6 +396,7 @@ export default function linkTranspiler(Element, symElement, options) {
     }
 
     Element.Normalized = function(a) {
+      if (unbound(a) || a?.kernel) nonlinear();
       if (a && a.normalized) return a.normalized();
       return a;
     }
