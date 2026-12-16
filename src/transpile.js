@@ -225,7 +225,7 @@ export default function linkTranspiler(Element, symElement, options) {
       if (tb === 'array') return b.map(b=>Element.lip(a,b));
       // Now resolve mv's / numbers
       if (ta == 'number') {
-        if (tb == 'number') return a|b;
+        if (tb == 'number') return a<<b;
         a = new options.classes.scalar(a);
       }  
       return a.lip(b);
@@ -246,7 +246,7 @@ export default function linkTranspiler(Element, symElement, options) {
       if (tb === 'array') return b.map(b=>Element.rip(a,b));
       // Now resolve mv's / numbers
       if (ta == 'number') {
-        if (tb == 'number') return a|b;
+        if (tb == 'number') return a>>b;
         a = new options.classes.scalar(a);
       }  
       return a.rip(b);

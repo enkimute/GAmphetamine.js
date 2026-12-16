@@ -4,6 +4,15 @@ import GAmphetamine from '../src/GAmphetamine';
 // Tests
 describe('GAmphetamine', () => {
 
+  test('numeric shifts select the eight corners and joins broadcast over planes', ()=>{
+    const distances = GAmphetamine('3DPGA', ()=>{
+      const points = Array.from({length:8},(_,i)=>!(1e0 + [1e1,1e2,1e3]*([i&1,(i>>1)&1,(i>>2)&1]-0.5)));
+      return points & [1e1,1e2,1e3];
+    });
+    expect(distances).toEqual(Array.from({length:8},(_,i)=>[0,1,2].map(j=>(i & (1<<j)) ? 0.5 : -0.5)));
+    expect(GAmphetamine('3DPGA', ()=>[3<<2,-8>>1])).toEqual([12,-4]);
+  });
+
   test('extensor inversion compares pivots to their original row scales', () => {
     const E = GAmphetamine(2, {baseType: Float64Array});
     const map = fn => E.extensor(fn, E.vector, E.vector);
