@@ -518,11 +518,84 @@ TBC
 
 ## **Graph Function**
 
-TBC
+`Element.graph(scene, options)` returns an SVG element by default or a WebGL
+canvas with `{gl:true}`. A scene is an array of items or a function that
+returns one. Append the graph to the document before calling `update()`.
+
+```js
+const GA = GAmphetamine('3DPGA');
+let x = 0;
+const graph = GA.graph(() => [GA.point(x,0,0), 'A'], {gl:true});
+document.body.appendChild(graph);
+
+x = 1;
+graph.update();                         // Run the scene function and redraw.
+graph.update([GA.point(0,1,0), 'B']);   // Replace the scene and redraw.
+```
+
+Both renderers keep the same DOM element. A replacement array or function
+remains in use for subsequent redraws. With `animate:true`, a manual update
+redraws immediately and keeps a single animation loop. Removing the element
+stops scheduled redraws. Call `update()` after reattaching it to resume.
+
+### Parametric curves and surfaces
+
+In a WebGL scene, use `t => ...` for a curve or `(u,v) => ...` for a surface.
+Parameters run from 0 to 1 inclusive. Set `f.dx` and `f.dy` to choose sample
+counts (defaults are 64 and 32). Curves are sampled on each redraw. Set
+`f.update = true` to resample a cached surface on the next redraw.
+
+Return points throughout or motors throughout. The first sample determines
+how the renderer interprets the whole curve or surface. Explicit `point`,
+`motor` and `rotor` types take precedence. For generic multivectors a pure
+grade `n-1` value indicates a point. If a motor starts at such a value,
+return `R(t) >>> !1e0` to specify the orbit of the origin explicitly.
+
+### WebGL meshes
+
+Pass a mesh as one item in the scene. For example, an indexed triangle
+with a different color at each vertex can be drawn with the following code.
+
+```js
+const mesh = {
+  data: [GA.point(0,0,0), GA.point(1,0,0), GA.point(0,1,0)],
+  idx: [0,1,2],
+  color: [1,0,0, 0,1,0, 0,0,1]
+};
+graph.update([mesh]);
+
+mesh.data[1] = GA.point(1,0,1);
+mesh.update = true;
+graph.update();
+```
+
+| Property | Meaning |
+| --- | --- |
+| `data` | With indices, an array of points. Without indices, an array of points, segments, triangles or quads. |
+| `idx` | Optional flat list of zero-based vertex indices, three per triangle. |
+| `color` | Optional flat list of RGB components from 0 to 1, one triple per triangle vertex in the vertex buffer. |
+| `transform` | Optional model motor. Changing it only requires a redraw. |
+| `update`, `reload` | Set either flag to refresh cached geometry after editing vertices, indices or colors. The renderer clears the flag when it processes the mesh. |
 
 ## **Graph Options**
 
-TBC
+| Option | Meaning |
+| --- | --- |
+| `renderer`, `gl` | Choose `'svg'` or `'gl'`. An explicit renderer takes precedence over the `gl` shorthand. |
+| `animate` | Redraw on each animation frame. Defaults to false. |
+| `grid`, `gridSize` | Show a reference grid. In WebGL, `gridSize` sets its half extent. |
+| `scale` | Zoom factor, initially 1. |
+| `h`, `p`, `h2`, `p2` | Orbit rotor parameters in the e13, e23, e14 and e24 planes, respectively. |
+| `lineWidth`, `pointRadius`, `fontSize` | Size multipliers, each initially 1. |
+| `style` | CSS properties applied when the graph is created. |
+| `width`, `height`, `alpha` | WebGL canvas CSS dimensions and background transparency. |
+
+
+`camera` specifies the camera pose as a unit motor `R`. Before perspective
+projection, the renderer applies `~R >>> X` to world geometry `X`. For a mesh
+with model transform `M`, the combined transform is `(~R * M) >>> X`.
+Setting both `camera` and `transform` to `R` therefore cancels the two motions.
+The WebGL viewing distance `z` is applied after this transform.
 
 ## **Custom Interpreter**
 

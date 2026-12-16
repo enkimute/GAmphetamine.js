@@ -38,6 +38,7 @@ import rationalPolynomial from './rationalPolynomial.js';
 import emitCoefficients from './coefficientEmitter.js';
 import { CoefficientNode } from './coefficientNodes.js';
 import getInterpreters from './renderInterpreters.js';
+import {updateCamera,worldToView} from './renderCamera.js';
 import { renderSVG } from './renderSVG.js';
 import { renderGL }  from './renderGL.js';
 import symbolicOperators from './symbolicOperators.js';
@@ -643,15 +644,17 @@ export default function Algebra(...args) {
 
   // Grade selection
   // (layout positions of fixed coefficients are not stored, read their constant value instead)
-  const layoutValue = (x,blade)=>{
+  options.layoutValue = (x,blade)=>{
     const t = options.types[x.tp], i = t.layout.indexOf(blade);
     if (i < 0) return 0;
     if (t.fixed?.[i]) return t.fixed[i];
-    return x[t.layout.slice(0, i).filter((_, j)=>!t.fixed?.[j]).length] ?? 0;
+    let slot = i;
+    if (t.fixed) for (let j=0; j<i; ++j) if (t.fixed[j]) --slot;
+    return x[slot] ?? 0;
   }
   Element.prototype.grade = function(n) {
     const t = options.types[n];
-    return new options.classes[t.name](...t.layout.filter((_, i)=>!t.fixed?.[i]).map(x=>layoutValue(this, x)));
+    return new options.classes[t.name](...t.layout.filter((_, i)=>!t.fixed?.[i]).map(x=>options.layoutValue(this, x)));
   }
 
   // Camera projection fallback (faster in high-d spaces)
@@ -974,40 +977,85 @@ export default function Algebra(...args) {
   // Graph handling.
   ///////////////////////////////////////////////////////////////////////////////////////////
 
-  const {interpretePGA} = getInterpreters(options);
+  const {interpretePGA,moveGL,moveSVG} = getInterpreters(options);
   options.interprete = {interpretePGA}[options.interpreter] ?? interpretePGA;
 
+  /**
+   * @typedef {Object} GraphOptions
+   * @property {'svg'|'gl'} [renderer='svg'] Renderer to use.
+   * @property {boolean|number} [gl] Select WebGL when renderer is omitted.
+   * @property {boolean|number} [animate] Redraw on each animation frame.
+   * @property {Object} [camera] Camera pose as a unit motor.
+   * @property {number} [h] Horizontal orbit angle (rotor parameter).
+   * @property {number} [p] Vertical orbit angle (rotor parameter).
+   * @property {number} [h2] Orbit parameter in the e14 plane.
+   * @property {number} [p2] Orbit parameter in the e24 plane.
+   * @property {number} [z] WebGL viewing distance.
+   * @property {number} [scale=1] Zoom factor.
+   * @property {boolean|number} [grid] Draw a reference grid.
+   * @property {number} [gridSize=1] WebGL grid half extent.
+   * @property {string} [width] WebGL canvas CSS width.
+   * @property {string} [height] WebGL canvas CSS height.
+   * @property {boolean|number} [alpha=true] Enable WebGL background transparency.
+   * @property {number} [lineWidth=1] Line width multiplier.
+   * @property {number} [pointRadius=1] Point size multiplier.
+   * @property {number} [fontSize=1] Label size multiplier.
+   * @property {Object} [style] CSS properties applied on creation.
+   */
+
+  /**
+   * @param {Array|Function} list Scene items or a function returning them.
+   * @param {GraphOptions} [Goptions]
+   * @returns A canvas or SVG element with update(scene) to replace or redraw the scene.
+   */
   Element.graph = function(list, Goptions = {}) {
-    options.render     = {renderSVG}[Goptions.renderer] ?? {'gl':renderGL, 'svg':renderSVG}[Goptions.renderer] ?? renderSVG;
-    Goptions.updateCam = ()=>{ if (options.n <= 3) return;
-      var [ch,sh,cp,sp] = [Math.cos(Goptions.h??0), Math.sin(Goptions.h??0), Math.cos(Goptions.p??0), Math.sin(Goptions.p??0)];
-      var R1 = options.Element.scalar(ch).add(options.Element.coeff("e13", sh));
-      var R2 = options.Element.scalar(cp).add(options.Element.coeff("e23", sp));
-      if (options.n >= 5) {
-        var [ch,sh,cp,sp] = [Math.cos(Goptions.h2??0), Math.sin(Goptions.h2??0), Math.cos(Goptions.p2??0), Math.sin(Goptions.p2??0)];
-        var R3 = options.Element.scalar(ch).add(options.Element.coeff("e14", sh));
-        var R4 = options.Element.scalar(cp).add(options.Element.coeff("e24", sp));
-        Goptions.autoCamera = R4.gp(R3).gp(R2).gp(R1);
-      } else {
-        Goptions.autoCamera = R2.gp(R1);
-      }
+    if (Goptions.gl && !Goptions.renderer) Goptions.renderer = 'gl';
+    const render = Goptions.renderer == 'gl' ? renderGL : renderSVG;
+    let result, items, pending = false;
+
+    function orbit(e) {
+      const [h,p] = e.buttons == 1 ? ['h','p'] : ['h2','p2'];
+      Goptions[h] = (Goptions[h]??0) - e.movementX/200;
+      Goptions[p] = (Goptions[p]??0) + e.movementY/200;
+      if (!Goptions.animate) update();
     }
-    var result;
-    // interaction and animation. 
-    function update() {
+
+    function movePoint(idx,x,y,z) {
+      const point = items[idx];
+      if (!(point instanceof Element)) return;
+      if (z !== undefined) moveGL(point,[x,y,z],Goptions);
+      else {
+        const scale = Goptions.scale??1;
+        moveSVG(point,[x/scale,y/scale],Goptions);
+      }
+      if (!Goptions.animate) update();
+    }
+
+    function zoom(e) {
+      e.preventDefault();
+      Goptions.scale = Math.max(0.001,(Goptions.scale??1)*(1-e.deltaY/5000));
+      if (!Goptions.animate) update();
+    }
+
+    // Manual redraws can satisfy WebGL's initial draw before the frame runs.
+    function frame() {
+      pending = false;
+      if (Goptions.animate || result.latedraw) update();
+    }
+
+    function update(scene = list) {
       if (result && !result.parentElement) return;
-      if (result) result.latedraw = false;
-      // first resolve to a list of actual items to render.
-      var items = (list instanceof Function) ? list():list;
-      if (Goptions.h !== undefined || Goptions.p !== undefined) Goptions.updateCam();  
-      if (!(items instanceof Array)) throw(new Error("Graph expects a list of elements to render."));
-      // now pass this list of items to the interpreter.
-      var drawitems = options.interprete(items, options, Goptions);
+      const next = typeof scene == 'function' ? scene() : scene;
+      if (!Array.isArray(next)) throw Error('Graph expects a list of elements to render.');
+      list = scene;
+      items = next;
+      updateCamera(options,Goptions);
+      const drawitems = options.interprete(items, options, Goptions);
       // GA level grid for 3D.
-      if (options.n >= 4 && Goptions.grid) {
+      if (render == renderSVG && options.n >= 4 && Goptions.grid) {
         // (set by name, the vector layout is not always e0,e1,e2,e3)
         const [e0,e1,e2,e3] = ['e0','e1','e2','e3'].map(b=>{ const v = options.Element.vector(); v[b] = 1; return v; });
-        const c = Goptions.camera ?? Goptions.autoCamera ?? Element.even(1,0,0,0,0,0,0,0);
+        const c = worldToView(Goptions) ?? Element.even(1,0,0,0,0,0,0,0);
         const vis = [e1,e2,e3].map( x=>c.sw(x).ip(e3.gp(4)));
         const L = 20, grid = Array.from({length:3},(_,d)=>{
             const [a,b,c] = [e1,e2,e3,e1,e2].slice(d);
@@ -1018,24 +1066,16 @@ export default function Algebra(...args) {
         }).flat(4);
         drawitems.splice(drawitems.findIndex(x=>typeof x != 'string'),0,...options.interprete(grid, options, Goptions));
       }
-      // next, pass this list of items to the renderer.
-      result = options.render(drawitems, options, Goptions, result);
-      // setup an update call.
-      result.movePoint = (idx, x, y)=>{
-         if (idx > 0 && items[idx]?.set) {
-           const cam = Goptions.camera || Goptions.autoCamera;
-           var v = (cam?cam.sw(items[idx]):items[idx]).undual(); v.e1 = x / (Goptions.scale??1); v.e2 = y / (Goptions.scale??1);// v.e0 = 1;
-           if (items[idx].set) items[idx].set(cam?cam.reverse().sw(v.dual()):v.dual());
-         }  
-         if (!Goptions.animate) update();
+      if (result) result.latedraw = false;
+      result = render(drawitems, options, Goptions, result);
+      if (!pending && (Goptions.animate || result.latedraw)) {
+        pending = true;
+        requestAnimationFrame(frame);
       }
-      // if we are animating, shedule update
-      result.onwheel = e=>{ e.preventDefault(); Goptions.scale = Math.max(0.001,(Goptions.scale??1) * (1-e.deltaY/5000)); if (!Goptions.animate) update(); }
-      if (Goptions.animate || result.latedraw) requestAnimationFrame(update); 
       return result;
-    } 
-    // render the first time.   
-    return update();
+    }
+
+    return Object.assign(update(),{update,orbit,movePoint,onwheel:zoom});
   }
 
   ///////////////////////////////////////////////////////////////////////////////////////////

@@ -86,17 +86,9 @@ export function renderSVG(items = [], options, Goptions = {}, ctx) {
     // Now install the point-drag mouse handler
     ctx.onmousemove = e=>{ 
       if (/** @type any */(ctx).selected === -1) {
-        if (e.buttons === 0) return;
-        if (e.buttons === 1) {
-          Goptions.h = (Goptions.h??0) - e.movementX/200;
-          Goptions.p = (Goptions.p??0) + e.movementY/200;
-        } else {
-          Goptions.h2 = (Goptions.h2??0) - e.movementX/200;
-          Goptions.p2 = (Goptions.p2??0) + e.movementY/200;
-        }
-        Goptions.updateCam();
-        return ctx.movePoint(-1,0,0);
-      }   
+        if (e.buttons) ctx.orbit(e);
+        return;
+      }
       const rect = ctx.getBoundingClientRect();
       const x=((e.clientX-rect.left)/(rect.width/4||128)-2)*(rect.width>rect.height?rect.width/rect.height:1),
             y=-((e.clientY-rect.top)/(rect.height/4||128)-2)*(rect.height>rect.width?rect.height/rect.width:1);
