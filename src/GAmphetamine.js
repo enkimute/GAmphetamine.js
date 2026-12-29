@@ -920,6 +920,12 @@ export default function Algebra(...args) {
     for (let j in options.classes) {
       let tpA = options.classes[j].prototype.tp|0;
       let ta = table[tpA];
+      if ((name === 'dual' || name === 'undual') && func.length == 1) {
+        // Scalar results are normally returned as primitive numbers. The dual (or undual) of a
+        // pseudoscalar is a scalar, so return it as a scalar object instead; otherwise dualizing it
+        // again fails because a primitive number has no .dual()/.undual().
+        options.classes[j].prototype[name] = function(R) { var r = ta[0](this,R); return typeof r === 'number' ? Element.scalar(r) : r; }
+      } else
       options.classes[j].prototype[name] =  (func.length==1) ? function(R)  { return ta[0](this,R); }
                                                              : function(B,R){ return ta[B.tp??0](this,B,R); }
     }                                                         
